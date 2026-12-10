@@ -339,15 +339,26 @@ void ToLower(std::wstring& s)
 
 void ToLower(std::string& s)
 {
-#if 1
+#if 0
     for (char& c : s)
         c = (char)tolower((unsigned char)c);
-    FAIL; //untested
 #else
     std::transform(s.begin(), s.end(), s.begin(),
         [](unsigned char c) { return std::tolower(c); }
     );
 #endif
+}
+std::string GetLower(const std::string& s)
+{
+    std::string r = s;
+    ToLower(r);
+    return r;
+}
+std::wstring GetLower(const std::wstring& s)
+{
+    std::wstring r = s;
+    ToLower(r);
+    return r;
 }
 
 

@@ -44,6 +44,8 @@ std::wstring ToString(const wchar_t* fmt, ...);
 std::string ToString(const Path& path);
 void ToLower(std::string& s);
 void ToLower(std::wstring& s);
+std::string GetLower(const std::string& s);
+std::wstring GetLower(const std::wstring& s);
 [[nodiscard]] i32 StringToInt(const char* string, i32 length);
 [[nodiscard]] i32 StringToInt(const char* string);
 void StringGetReadableByteSize(std::string& out, const u64 v);

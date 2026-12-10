@@ -143,7 +143,7 @@ template<typename T>
 template<typename T>
 bool CopyArrayView(const ArrayView<T> source, ArrayView<T>& dest)
 {
-    VALIDATE_VM(dest.Bytes() != source.Bytes(), false, LogLevel_Error, "Trying to CopyArrayView but memory size is missmatched source: %i dest: %i", source.Bytes(), dest.Bytes());
+    VALIDATE_VM(dest.Bytes() == source.Bytes(), false, LogLevel_Error, "Trying to CopyArrayView but memory size is missmatched source: %i dest: %i", source.Bytes(), dest.Bytes());
     ASSERT(source.count == dest.count);//what do we do here if this isn't true?
     //dest.count = source.count;
     memmove((void*)dest.data, (void*)source.data, source.Bytes());
