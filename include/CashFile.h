@@ -65,4 +65,6 @@ inline bool FileWrite(const char* path, const ArrayView<T> data) { return FileWr
 bool FileDelete(const char* path);
 //
 [[nodiscard]] bool FileExists(const char* path);
+//[[nodiscard]] bool FileExists(const Path& path);
 [[nodiscard]] bool FileIsDir(const char* path);
+//[[nodiscard]] bool FileIsDir(const Path& path);

@@ -160,6 +160,7 @@ bool FileDelete(const char* path)
 {
     return SDL_GetPathInfo(path, nullptr);
 }
+//[[nodiscard]] bool FileExists(const Path& path) { return FileExists(ToString(path).c_str()); }
 
 [[nodiscard]] bool FileIsDir(const char* path)
 {
@@ -167,3 +168,4 @@ bool FileDelete(const char* path)
     SDL_GetPathInfo(path, &info);
     return info.type == SDL_PATHTYPE_DIRECTORY;
 }
+//[[nodiscard]] bool FileIsDir(const Path& path) { return FileIsDir(ToString(path).c_str()); }

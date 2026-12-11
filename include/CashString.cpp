@@ -292,6 +292,32 @@ std::vector<i32> FileToIntArray(const char* fileName)
         return TextToIntArray(str);
 }
 
+// Next line from *pos (without the line ending); advances *pos. Returns false at the end.
+const char* StringGetNextLine(const char* text, u64* out_line_length)
+{
+    if (!text)
+    {
+        if (out_line_length)
+            *out_line_length = 0;
+        return nullptr;
+    }
+
+    const char* eol = StringFindFirst(text, '\n');
+
+    if (out_line_length)
+    {
+        u64 len = eol ? (u64)(eol - text) : strlen(text);
+        if (len && text[len - 1] == '\r')
+            len--;
+        *out_line_length = len;
+    }
+
+    if (!eol)
+        return nullptr;
+
+    return eol + 1;
+}
+
 i32 NumberLengthInString(const char* string)
 {
 
@@ -467,6 +493,15 @@ const char* StringRemoveTrailing(Arena* arena, const char* s, const char r)
         return (const char*)ArenaPush(arena, i);
     }
     return (const char*)ArenaPush(arena, s);
+}
+
+std::string StringGetTrimmedSubstring(const std::string& s, const char* bounds)
+{
+    const u64 b = s.find_first_not_of(bounds);
+    if (b == std::string::npos)
+        return std::string();
+    const u64 e = s.find_last_not_of(bounds);
+    return s.substr(b, e - b + 1);
 }
 
 const char* StringEatWhitespace(const char* input)

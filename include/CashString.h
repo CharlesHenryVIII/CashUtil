@@ -38,7 +38,9 @@ std::vector<std::string> TextToStringArray(const char* text, const char* lineEnd
 std::vector<std::string> TextCsvToStringArray(const char* text);
 std::vector<std::string> FileToStringArray(const char* fileName);
 std::vector<std::string> FileToStringArray(const char* fileName, const char* lineEnd);
+const char* StringGetNextLine(const char* text, u64* out_line_length = nullptr);
 [[nodiscard]] i32 NumberLengthInString(const char* string);
+
 std::string ToString(const char* fmt, ...);
 std::wstring ToString(const wchar_t* fmt, ...);
 std::string ToString(const Path& path);
@@ -54,6 +56,7 @@ bool StringRemoveLeading (std::string& string, const char remove);
 bool StringRemoveTrailing(std::string& string, const char remove);
 [[nodiscard]] const char* StringRemoveLeading (Arena* arena, const char* s, const char remove);
 [[nodiscard]] const char* StringRemoveTrailing(Arena* arena, const char* s, const char remove);
+std::string StringGetTrimmedSubstring(const std::string& s, const char* bounds);
 
 [[nodiscard]] const char* StringEatWhitespace(const char* input);
 [[nodiscard]] const char* StringEatWord(const char* word);
