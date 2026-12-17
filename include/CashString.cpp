@@ -332,7 +332,7 @@ std::string ToString(const char* fmt, ...)
     va_list args;
     va_start(args, fmt);
     char buffer[4096];
-    const i32 char_written = Sprintf(buffer, arrsize(buffer), fmt, args);
+    const i32 char_written = SprintfArgs(buffer, arrsize(buffer), fmt, args);
     ASSERT(char_written < sizeof(buffer));
     va_end(args);
     return buffer;
@@ -373,6 +373,10 @@ void ToLower(std::string& s)
         [](unsigned char c) { return std::tolower(c); }
     );
 #endif
+}
+char GetLower(const char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (i8)(c - 'A' + 'a') : c;
 }
 std::string GetLower(const std::string& s)
 {

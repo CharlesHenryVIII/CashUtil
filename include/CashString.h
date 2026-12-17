@@ -46,6 +46,7 @@ std::wstring ToString(const wchar_t* fmt, ...);
 std::string ToString(const Path& path);
 void ToLower(std::string& s);
 void ToLower(std::wstring& s);
+char GetLower(const char c);
 std::string GetLower(const std::string& s);
 std::wstring GetLower(const std::wstring& s);
 [[nodiscard]] i32 StringToInt(const char* string, i32 length);
@@ -100,6 +101,10 @@ template<u64 SizeDest>
 void StringCopy(InlineString<SizeDest>& dest, const std::string& source)
 {
     memmove(dest.s, source.c_str(), Min<size_t>(dest.max_len, source.size()));
+}
+inline void StringCopy(StringView& dest, const StringView& source)
+{
+    CopyArrayView(source, dest);
 }
 
 //File path helpers

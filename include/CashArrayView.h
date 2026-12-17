@@ -9,7 +9,8 @@ struct ArrayView {
     u64 count = 0;
     T* data = 0;
 
-    [[nodiscard]] inline operator ArrayView<const T>() const
+    //NOTE(CSH): ArrayView<char> -> ArrayView<const char>
+    [[nodiscard]] inline operator ArrayView<const T>() const requires (!std::is_const_v<T>)
     {
         return { count, data };
     }
@@ -56,62 +57,29 @@ struct ArrayView {
         return sizeof(T);
     }
 
-    bool CopyFrom(const ArrayView<T> source)
+    bool CopyFrom(const ArrayView<const T> source) requires (!std::is_const_v<T>)
     {
-        VALIDATE_VM(Bytes() != source.Bytes(), false, LogLevel_Error, "Trying to create SubArrayView with start + length: %i longer than the source: %i", source.Bytes(), Bytes());
-        memmove((void*)data, (void*)source.data, source.Bytes());
+        VALIDATE_VM(Bytes() < source.Bytes(), false, LogLevel_Error, "CopyFrom source %llu bytes > destination %llu bytes", source.Bytes(), Bytes());
+        memmove((void*)data, (const void*)source.data, source.Bytes());
         count = source.count;
+        return true;
     }
 };
 
-typedef ArrayView<char>     StringView;
-typedef ArrayView<wchar_t> WStringView;
+typedef ArrayView<char>           StringView;
+typedef ArrayView<const char>     ConstStringView;
+typedef ArrayView<wchar_t>        WStringView;
+typedef ArrayView<const wchar_t>  ConstWStringView;
 
-template<typename T, u64 size>
-[[nodiscard]] constexpr ArrayView<T> CreateArrayView(T(&source)[size])
-{
-    ArrayView<T> view;
-    view.count = size;
-    view.data = source;
-    return view;
-}
+//template<u64 size>              [[nodiscard]] constexpr inline StringView      CreateStringView(char(&source)[size]) { return { .count = size, .data = source}; }
+template<typename T, u64 size>  [[nodiscard]] constexpr inline ArrayView<T>    CreateArrayView(T(&source)[size]) { return { .count = size, .data = source}; }
+//template<u64 size>  [[nodiscard]] constexpr inline StringView CreateArrayView(char(&source)[size]) { return { .count = size, .data = source}; }
 
-template<typename T>
-[[nodiscard]] constexpr ArrayView<T> CreateArrayView(T* source, u64 count)
-{
-    ArrayView<T> view;
-    view.count = count;
-    view.data = source;
-    return view;
-}
-
-template<typename T>
-[[nodiscard]] constexpr ArrayView<T> CreateArrayView(std::vector<T>& source)
-{
-    ArrayView<T> view;
-    view.count = source.size();
-    view.data = source.data();
-    return view;
-}
-
-template<typename T>
-[[nodiscard]] constexpr ArrayView<const T> CreateArrayView(const std::vector<T>& source)
-{
-    ArrayView<const T> view = {
-        .count = source.size(),
-        .data = source.data(),
-    };
-    return view;
-}
-
-[[nodiscard]] constexpr inline StringView CreateArrayView(std::string& source)
-{
-    StringView view = {
-        .count = source.size(),
-        .data = source.data(),
-    };
-    return view;
-}
+template<typename T> [[nodiscard]] constexpr inline ArrayView<T>        CreateArrayView(T* source, u64 count)           { return { .count = count, .data = source}; }
+template<typename T> [[nodiscard]] constexpr inline ArrayView<T>        CreateArrayView(      std::vector<T>& source)   { return { .count = source.size(), .data = source.data() }; }
+template<typename T> [[nodiscard]] constexpr inline ArrayView<const T>  CreateArrayView(const std::vector<T>& source)   { return { .count = source.size(), .data = source.data() }; }
+[[nodiscard]] constexpr inline StringView       CreateArrayView(std::string& source)        { return { .count = source.size(), .data = source.data() }; }
+[[nodiscard]] constexpr inline ConstStringView  CreateArrayView(const std::string& source)  { return { .count = source.size(), .data = source.data() }; }
 
 template<typename T>
 [[nodiscard]] ArrayView<T> CreateSubArrayView(const ArrayView<T> source, u64 length)

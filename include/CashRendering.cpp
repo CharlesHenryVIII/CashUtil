@@ -1869,7 +1869,7 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params)
     ZoneScoped;
     DrawCall* draw = s_draws.CreateNew();
     VALIDATE_V(draw, false);
-    draw->name.CopyFrom(name);
+    draw->name.CopyReplaceFrom(name);
     draw->params = params;
 
     //TODO(CSH): Remove the constant delete and new allocations and create something more static

@@ -467,6 +467,7 @@ struct StaticArray
     //Bytes of currently used array
     [[nodiscard]] inline u64 Bytes() const { return sizeof(T) * used; }
     [[nodiscard]] inline u64 GetCount() const { return count; }
+    [[nodiscard]] inline bool IsFull() const { return GetCount() == used; }
 
     inline T* Add(const T& item)
     {
@@ -499,7 +500,7 @@ struct StaticArray
     }
     inline u8* AddRaw(const u8* in_data, const u64 size)
     {
-        VALIDATE_V(size + used < count, nullptr);
+        VALIDATE_V(size + used <= count, nullptr);
         memmove((void*)(data + used), in_data, size);
         u8* element = (u8*)(data + used);
         used = used + size;
@@ -580,23 +581,44 @@ struct InlineString : StaticArray<char, _count>
     InlineString(const char* str)
     {
         if (str)
-            CopyFrom(str);
+            CopyReplaceFrom(str);
     }
 
-    u8* CopyFrom(const char* s, u64 len)
+    u8* CopyAddFrom(const char* s, u64 len)
     {
+        if (!len)
+            return (u8*)this->data;
+        u8* c = nullptr;
         if (len <= _count)
-            return this->AddRaw((u8*)s, len);
+            c = this->AddRaw((u8*)s, len);
+        else
+        {
+            FAIL;
+            len = _count - 1;
+            c = this->AddRaw((u8*)s, len);
+        }
+        if (this->Last() != 0)
+        {
+            if (this->IsFull())
+                this->Last() = 0;
+            else
+                this->Add(0);
+        }
 
-        FAIL;
-        len = _count - 1;
-        u8* c = this->AddRaw((u8*)s, len);
-        this->Add(0);
         return c;
     }
 
-    u8* CopyFrom(const char* str)           { return CopyFrom(str,      strlen(str) + 1); };
-    u8* CopyFrom(const InlineString& str)   { return CopyFrom(str.data, str.used); };
+    u8* CopyAddFrom(const char* str)            { return CopyAddFrom(str,      strlen(str) + 1); };
+    u8* CopyAddFrom(const std::string& str)     { return CopyAddFrom(str.c_str(), str.size() + 1); };
+    u8* CopyAddFrom(const InlineString& str)    { return CopyAddFrom(str.data, str.used); };
+    u8* CopyAddFrom(StringView str)            { return CopyAddFrom(str.data, str.size() + 1); };
+    u8* CopyAddFrom(ConstStringView str)       { return CopyAddFrom(str.data, str.count); };
+
+    u8* CopyReplaceFrom(const char* str)        { this->used = 0; return CopyAddFrom(str); };
+    u8* CopyReplaceFrom(const std::string& str) { this->used = 0; return CopyAddFrom(str); };
+    u8* CopyReplaceFrom(const InlineString& str){ this->used = 0; return CopyAddFrom(str); };
+    u8* CopyReplaceFrom(StringView str)        { this->used = 0; return CopyAddFrom(str); };
+    u8* CopyReplaceFrom(ConstStringView str)   { this->used = 0; return CopyAddFrom(str); };
 
     //TODO(CSH): Fix this so that it will not recursivly compile
     //void Sprintf()
@@ -604,17 +626,20 @@ struct InlineString : StaticArray<char, _count>
     //    SprintfArgs(data, arrsize(buf), fmt, args);
     //}
 
+    std::string ToString()
+    {
+        std::string r(this->data, this->used);
+        return r;
+    }
     InlineString& operator=(const char* str)
     {
-        this->used = 0;
         if (str)
-            CopyFrom(str);
+            CopyReplaceFrom(str);
         return *this;
     }
     InlineString& operator=(const InlineString& str)
     {
-        this->used = 0;
-        CopyFrom(str);
+        CopyReplaceFrom(str);
         return *this;
     }
 };
