@@ -264,7 +264,7 @@ struct SysNetworkAdapterInfo
     bool multicast_enabled;
 };
 
-bool CashInit(ArrayView<const ArrayView<const u8>> app_icons, const ArrayView<const char*>& logo);
+bool CashInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons, const ArrayView<const char*>& logo);
 void CashDestroy();
 void CashFrameInit(double& delta_time, double& total_time);
 void* SysGetWindowHandle(SDL_Window* window);

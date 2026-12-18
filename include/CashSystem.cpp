@@ -13,9 +13,9 @@
 
 SysInfo g_sysinfo;
 
-bool CashInit(ArrayView<const ArrayView<const u8>> app_icons, const ArrayView<const char*>& logo)
+bool CashInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons, const ArrayView<const char*>& logo)
 {
-    VALIDATE_VM(CashRenderInit(app_icons), false, LogLevel_Error, "Failed to init Renderer");
+    VALIDATE_VM(CashRenderInit(app_name, app_icons), false, LogLevel_Error, "Failed to init Renderer");
     VALIDATE_VM(OSInit(), false, LogLevel_Error, "Failed to init OS");
     CashImguiInit();
     ConsoleInit(logo);

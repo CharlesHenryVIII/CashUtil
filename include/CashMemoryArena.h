@@ -22,12 +22,21 @@ struct ArenaParams {
 [[nodiscard]]   Arena   ArenaAlloc(const u64 reserve_size = Mebibytes(64), const u64 commit_size = 0);
                 void    ArenaFree(Arena* arena);
                 void    ArenaClear(Arena* arena);
-[[nodiscard]]   void*   ArenaPush(Arena* arena, u64 size, u64 alignment = CASH_DEFAULT_ALIGNMENT, bool zero = true);
+[[nodiscard]]   void*   ArenaPush(Arena* arena, u64 size, u64 alignment = CASH_DEFAULT_ALIGNMENT);
 
-#define ArenaPushStruct(arena, type)        (type*)_ArenaPush(arena, sizeof(size), alignof(type), true)
-#define ArenaPushArray(arena, count, type)  (type*)_ArenaPush(arena, (count) * sizeof(type), alignof(type[1]), true)
+//Position based scratch usage:
+//  const u64 pos = ArenaPos(arena); ...temporary pushes... ArenaPopTo(arena, pos);
+[[nodiscard]]   u64     ArenaPos(const Arena* arena);
+                void    ArenaPopTo(Arena* arena, u64 pos);
+
+#define ArenaPushStruct(arena, type)        ((type*)ArenaPush((arena), sizeof(type), alignof(type)))
+#define ArenaPushArray(arena, count, type)  ((type*)ArenaPush((arena), (u64)(count) * sizeof(type), alignof(type)))
 
 
 
-[[nodiscard]]   char* ArenaPush(Arena* arena, const char* fmt, ...);
-[[nodiscard]]   char* ArenaPushArgs(Arena* arena, const char* fmt, va_list args);
+[[nodiscard]] char* ArenaPush(Arena* arena, const char* fmt, ...);
+[[nodiscard]] char* ArenaPushArgs(Arena* arena, const char* fmt, va_list args);
+//Plain copy. Overload resolution picks this over the printf style version when no format arguments are passed.
+//[[nodiscard]] char* ArenaPush(Arena* arena, const char* string);
+//Copies the string (not treated as a format string), always null terminated
+[[nodiscard]] char* ArenaPushString(Arena* arena, const char* string, u64 length);

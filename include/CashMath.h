@@ -11,7 +11,7 @@
 #define BIT(num) (1<<(num))
 #define HasBit(n, pos) ((n) & (1 << (pos)))
 #define MATH_PREFIX [[nodiscard]] inline
-#define MATH_CONSTEXPR_PREFIX constexpr [[nodiscard]]
+#define MATH_CONSTEXPR_PREFIX [[nodiscard]] constexpr
 
 using i8  = int8_t;
 using i16 = int16_t;

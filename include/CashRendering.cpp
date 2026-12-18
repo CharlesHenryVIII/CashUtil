@@ -1398,28 +1398,29 @@ bool UpdateUniform(UniformID id, ArrayView<u8> data_array, const u32 slot)
 
 #include "ft2build.h"
 #include FT_FREETYPE_H
+#include FT_SYNTHESIS_H
 
 // Include in header mode to get struct definitions
 #define STB_RECT_PACK_IMPLEMENTATION
 #include "stb/stb_rect_pack.h"
 
-//characters per row * rows * verts per character
-#define VERTS_PER_CHARACTER 6
-#define CHAR_PER_ROW 256
-#define MAX_ROWS 128
-#define MAX_VERTS CHAR_PER_ROW * MAX_ROWS * VERTS_PER_CHARACTER
+//Shared 2D vertex stream (fonts, console and every Draw* 2D function)
+#define MAX_2D_VERTS (512 * 1024)
+#define FONT_MAX_ATLAS_SIZE 4096
+#define FONT_WHITE_BLOCK 4      //solid white texels in every atlas so shapes can share the text batch
+#define FONT_TAB_SPACES 4
 
-static struct FontData {
-    StaticArray<Vertex_PTC, Mebibytes(2)> vertices;
+static struct Render2DData {
+    Arena vertices;                     //Vertex_PTC, cleared every frame after upload
     GpuBufferID vertex_buffer = {};
-    PipelineID pipeline = 0;
-    UniformID uniform = 0;
-} s_font;
-
-
-#define FONT_BITMAP_SIZE_X  512
-#define FONT_BITMAP_SIZE_Y  512
-#define FONT_BITMAP_SIZE_BYTES (FONT_BITMAP_SIZE_X * FONT_BITMAP_SIZE_Y * sizeof(u32))
+    PipelineID pipeline = {};
+    UniformID uniform = {};
+    //Texture of the most recent 2D draw and a uv inside it that samples solid white.
+    //Shapes reuse it so a run of text + shapes stays a single draw call.
+    TextureID last_texture = {};
+    Vec2 last_white_uv = {};
+    bool warned_full = false;
+} s_2d;
 
 struct Glyph
 {
@@ -1435,24 +1436,27 @@ struct CashFont
 
     TextureID texture = {};
     Glyph char_data[FONT_CHAR_COUNT] = {};
+    u32 first_char = FONT_CHAR_START;
+    u32 last_char = FONT_CHAR_START + FONT_CHAR_COUNT - 1;
+    Vec2 white_uv = {};
 
     FontInfo info;
 
-    Glyph& GetGlyph(u32 utf8_index)
+    bool HasGlyph(u32 codepoint) const
     {
-        if (utf8_index < FONT_CHAR_START || utf8_index > FONT_CHAR_FINAL_INDEX)
-        {
-            FAIL;
-            Log("CashConsole", LogLevel_Error, "Trying to get glyph that doesn't exist");
-            return char_data[0];
-        }
-        return char_data[utf8_index - FONT_CHAR_START];
+        return codepoint >= first_char && codepoint <= last_char;
     }
 
-    const Glyph& GetGlyph(u32 utf8_index) const
+    //Characters outside of the loaded range are drawn as '?'
+    const Glyph& GetGlyph(u32 codepoint) const
     {
-        VALIDATE_VM(utf8_index >= FONT_CHAR_START && utf8_index < FONT_CHAR_FINAL_INDEX, char_data[0], LogLevel_Error, "Trying to get glyph that doesn't exist");
-        return char_data[utf8_index - FONT_CHAR_START];
+        if (!HasGlyph(codepoint))
+            codepoint = HasGlyph('?') ? '?' : first_char;
+        return char_data[codepoint - FONT_CHAR_START];
+    }
+    Glyph& GetGlyph(u32 codepoint)
+    {
+        return const_cast<Glyph&>(static_cast<const CashFont*>(this)->GetGlyph(codepoint));
     }
 };
 
@@ -1488,13 +1492,6 @@ void FontInit()
             .has_index_buffer = false,
             .front_ccw_winding_order = true,
             .alpha_to_coverage_enabled = false,
-
-            //.depth,
-            //.depth_compare_func,
-            //.depth_bias = 0.0f,
-            //.depth_bias_slope_scale = 0.0f,
-            //.depth_bias_clamp = 0.0f,
-
             .stencil = gfx.stencil_2d,
         };
 
@@ -1502,170 +1499,613 @@ void FontInit()
             .texture = gfx.hdr_target,
             .blend = gfx.blend_normal,
         };
-        //params.targets[0].blend.enabled = true;
-        //params.targets[0].blend.src_factor_rgb = BlendFactor_SrcAlpha;
-        //params.targets[0].blend.dst_factor_rgb = BlendFactor_OneMinusSrcAlpha;
-        //params.targets[0].blend.op_rgb      = BlendOp_Add;
-        //params.targets[0].blend.src_factor_alpha = BlendFactor_One;
-        //params.targets[0].blend.dst_factor_alpha = BlendFactor_Zero;
-        //params.targets[0].blend.op_alpha    = BlendOp_Add;
         params.targets[0].mask = ColorMask_RGB;
-        params.name = "Console Pipeline";
+        params.name = "2D Pipeline";
 
-        s_font.pipeline = CreatePipeline(params);
+        s_2d.pipeline = CreatePipeline(params);
     }
     {
         GpuBufferParams params = {
-            .name = "Console Vertex Buffer",
+            .name = "2D Vertex Buffer",
             .flags = GpuBufferFlag_StreamUpdate,
             .type = GpuBufferType_Vertex,
-            .max_size = MAX_VERTS * sizeof(Vertex_PTC),
+            .max_size = MAX_2D_VERTS * sizeof(Vertex_PTC),
         };
-        s_font.vertex_buffer = CreateGpuBuffer(params);
+        s_2d.vertex_buffer = CreateGpuBuffer(params);
     }
+    s_2d.vertices = ArenaAlloc(MAX_2D_VERTS * sizeof(Vertex_PTC));
 
     ShaderConstants_Blit2D uniform;
     Get2DMatrix(uniform.orthographic);
-    s_font.uniform = CreateUniform(CreateArrayView((u8*)&uniform, sizeof(uniform)), 0);
+    s_2d.uniform = CreateUniform(CreateArrayView((u8*)&uniform, sizeof(uniform)), 0);
 }
+
+//========================
+//   2D draw call helpers
+//========================
+
+static u32 Get2DVertexCount()
+{
+    return (u32)(s_2d.vertices.used / sizeof(Vertex_PTC));
+}
+
+//Returns space for 'count' vertices at the end of the 2D vertex stream or nullptr when full
+static Vertex_PTC* Reserve2D(u32 count)
+{
+    if (!s_2d.vertices.data || !count)
+        return nullptr;
+    if (Get2DVertexCount() + count > MAX_2D_VERTS)
+    {
+        if (!s_2d.warned_full)
+            Log("CashRendering", LogLevel_Warning, "2D vertex buffer full (%u vertices), dropping draws this frame", MAX_2D_VERTS);
+        s_2d.warned_full = true;
+        return nullptr;
+    }
+    return (Vertex_PTC*)ArenaPush(&s_2d.vertices, count * sizeof(Vertex_PTC), alignof(Vertex_PTC));
+}
+
+//Submits the vertices [first, current end) as a 2D draw call
+static void Submit2D(const char* name, u32 first, TextureID texture, const SimpleRect& scissor)
+{
+    const u32 end = Get2DVertexCount();
+    if (end <= first)
+        return;
+
+    DrawCallParams draw = {};
+    draw.pipeline = s_2d.pipeline;
+    draw.bindings.vertex_buffer = s_2d.vertex_buffer;
+    draw.bindings.read_textures.Add(texture);
+    draw.bindings.samplers.Add(gfx.common_sampler);
+    draw.vertex_index = (i32)first;
+    draw.vertex_length = (i32)(end - first);
+    draw.scissor = scissor;
+    draw.uniforms.Add(s_2d.uniform);
+    draw.color_targets[0] = gfx.hdr_target;
+    draw.draw_to_backbuffer = false;
+
+    CreateDrawCall(name, draw);
+}
+
+//Texture + uv used for solid color geometry. Reuses the texture of the previous 2D
+//draw (font atlases contain a white block) so mixed text and shapes batch together.
+static TextureID Solid2DTexture(Vec2* white_uv)
+{
+    if (s_2d.last_texture.IsValid())
+    {
+        *white_uv = s_2d.last_white_uv;
+        return s_2d.last_texture;
+    }
+    *white_uv = { 0.5f, 0.5f };
+    return gfx.plain_texture;
+}
+
+static void SetLast2DTexture(TextureID texture, Vec2 white_uv)
+{
+    s_2d.last_texture = texture;
+    s_2d.last_white_uv = white_uv;
+}
+
+//Scissor rects of draw calls use a bottom left origin (see RenderDrawCalls).
+//Returns false when the top left / y down box can't be visible inside the scissor.
+static bool Visible2D(float x0, float y0, float x1, float y1, const SimpleRect& scissor)
+{
+    if (IsNearZero(scissor.left) && IsNearZero(scissor.bot) && IsNearZero(scissor.right) && IsNearZero(scissor.top))
+        return x1 >= 0 && y1 >= 0 && x0 <= (float)gfx.window_size.x && y0 <= (float)gfx.window_size.y;
+    const float h = (float)gfx.window_size.y;
+    const float s_left  = Min(scissor.left, scissor.right);
+    const float s_right = Max(scissor.left, scissor.right);
+    const float s_top   = h - Max(scissor.bot, scissor.top);
+    const float s_bot   = h - Min(scissor.bot, scissor.top);
+    return x1 >= s_left && x0 <= s_right && y1 >= s_top && y0 <= s_bot;
+}
+
+SimpleRect Scissor2D(float x, float y, float w, float h)
+{
+    const float fb_h = (float)gfx.window_size.y;
+    SimpleRect r;
+    r.left  = x;
+    r.right = x + Max(w, 0.0f);
+    r.bot   = fb_h - (y + Max(h, 0.0f));
+    r.top   = fb_h - y;
+    return r;
+}
+
+static inline void Quad2D(Vertex_PTC* v, float x0, float y0, float x1, float y1, Color color, SimpleRect uv)
+{
+    //uv.top/left map to (x0, y0)
+    const Vertex_PTC tl = { { x0, y0 }, color, { uv.left,  uv.top } };
+    const Vertex_PTC bl = { { x0, y1 }, color, { uv.left,  uv.bot } };
+    const Vertex_PTC tr = { { x1, y0 }, color, { uv.right, uv.top } };
+    const Vertex_PTC br = { { x1, y1 }, color, { uv.right, uv.bot } };
+    v[0] = tl; v[1] = bl; v[2] = tr;
+    v[3] = tr; v[4] = bl; v[5] = br;
+}
+
+//========================
+//        2D shapes
+//========================
 
 void DrawRect(SimpleRect rect, Color color, const SimpleRect& scissor)
 {
-    const SimpleRect uv = {
-        .left = 0,
-        .bot = 0,
-        .right = 1,
-        .top = 1,
-    };
-    // 6 verts in a quad
-    const Vertex_PTC top_left  = { rect.TopLeft(),  color, uv.TopLeft()  }; //0 Top Left
-    const Vertex_PTC bot_left  = { rect.BotLeft(),  color, uv.BotLeft()  }; //1 Bot Left
-    const Vertex_PTC top_right = { rect.TopRight(), color, uv.TopRight() }; //2 Top Right
-    const Vertex_PTC bot_right = { rect.BotRight(), color, uv.BotRight() }; //3 Bot Right
+    const float x0 = Min(rect.left, rect.right);
+    const float x1 = Max(rect.left, rect.right);
+    const float y0 = Min(rect.top, rect.bot);
+    const float y1 = Max(rect.top, rect.bot);
+    if (x1 <= x0 || y1 <= y0 || color.a <= 0.0f || !Visible2D(x0, y0, x1, y1, scissor))
+        return;
+    Vec2 uv;
+    const TextureID texture = Solid2DTexture(&uv);
+    const u32 first = Get2DVertexCount();
+    Vertex_PTC* v = Reserve2D(6);
+    if (!v)
+        return;
+    SimpleRect uvs;
+    uvs.left = uvs.right = uv.x;
+    uvs.top = uvs.bot = uv.y;
+    Quad2D(v, x0, y0, x1, y1, color, uvs);
+    Submit2D("2D Rect", first, texture, scissor);
+}
 
-    Vertex_PTC verts[6] = {
-        // First part of Quad
-        top_left,
-        bot_left,
-        top_right,
+void DrawTriangles2D(ArrayView<const Vertex_PTC> vertices, TextureID texture, const SimpleRect& scissor)
+{
+    if (vertices.count < 3)
+        return;
+    const u32 count = (u32)(vertices.count - vertices.count % 3);
+    const u32 first = Get2DVertexCount();
+    Vertex_PTC* v = Reserve2D(count);
+    if (!v)
+        return;
+    memcpy(v, vertices.data, count * sizeof(Vertex_PTC));
+    if (!texture.IsValid())
+        texture = gfx.plain_texture;
+    Submit2D("2D Triangles", first, texture, scissor);
+}
 
-        //Second part of quad
-        top_right,
-        bot_left,
-        bot_right,
-    };
-    const i32 start_index = (i32)s_font.vertices.used;
-    s_font.vertices.Add(CreateArrayView(verts));
-    const i32 end_index = (i32)s_font.vertices.used;
+void DrawRectOutline(SimpleRect rect, float thickness, Color color, const SimpleRect& scissor)
+{
+    const float x0 = Min(rect.left, rect.right);
+    const float x1 = Max(rect.left, rect.right);
+    const float y0 = Min(rect.top, rect.bot);
+    const float y1 = Max(rect.top, rect.bot);
+    const float t = Min(thickness, Min(x1 - x0, y1 - y0) * 0.5f);
+    if (t <= 0.0f)
+        return;
+    DrawRect(MakeRect2D(x0, y0, x1 - x0, t), color, scissor);
+    DrawRect(MakeRect2D(x0, y1 - t, x1 - x0, t), color, scissor);
+    DrawRect(MakeRect2D(x0, y0 + t, t, (y1 - y0) - 2 * t), color, scissor);
+    DrawRect(MakeRect2D(x1 - t, y0 + t, t, (y1 - y0) - 2 * t), color, scissor);
+}
 
-    DrawCallParams draw = {};
-    draw.pipeline = s_font.pipeline;
-    draw.bindings = {};
-    draw.bindings.vertex_buffer = s_font.vertex_buffer;
-    draw.bindings.read_textures.Add(gfx.plain_texture);
-    draw.bindings.samplers.Add(gfx.common_sampler);
+static Vec2 Normalize2D(float x, float y)
+{
+    const float d = x * x + y * y;
+    if (d > 0.0f)
+    {
+        const float inv = 1.0f / sqrtf(d);
+        return { x * inv, y * inv };
+    }
+    return { 0.0f, 0.0f };
+}
 
-    draw.vertex_index = start_index;
-    draw.vertex_length = end_index - start_index + 1;
-    draw.scissor = scissor;
+static void Bounds2D(ArrayView<const Vec2> p, float pad, float* x0, float* y0, float* x1, float* y1)
+{
+    *x0 = *x1 = p[0].x;
+    *y0 = *y1 = p[0].y;
+    for (u64 i = 1; i < p.count; i++)
+    {
+        *x0 = Min(*x0, p[i].x); *x1 = Max(*x1, p[i].x);
+        *y0 = Min(*y0, p[i].y); *y1 = Max(*y1, p[i].y);
+    }
+    *x0 -= pad; *y0 -= pad; *x1 += pad; *y1 += pad;
+}
 
-    draw.color_actions[0] = { };
-    draw.depth_action = { };
-    draw.stencil_action = { };
+//Convex polygon with a 1px feathered (anti-aliased) edge
+void DrawConvexPolygon(ArrayView<const Vec2> points, Color color, const SimpleRect& scissor)
+{
+    const u64 n = points.count;
+    if (n < 3 || color.a <= 0.0f)
+        return;
+    float bx0, by0, bx1, by1;
+    Bounds2D(points, 1.0f, &bx0, &by0, &bx1, &by1);
+    if (!Visible2D(bx0, by0, bx1, by1, scissor))
+        return;
 
-    //ShaderConstants_Blit2D uniform = {
-    //    .orthographic = gb_mat4_identity(),
-    //};
-    //UpdateUniform(s_console.uniform, CreateArrayView((u8*)&uniform, sizeof(uniform)), 0);
-    draw.uniforms.Add(s_font.uniform);
+    float area = 0.0f;
+    for (u64 i = 0; i < n; i++)
+    {
+        const Vec2& a = points[i];
+        const Vec2& b = points[(i + 1) % n];
+        area += a.x * b.y - b.x * a.y;
+    }
+    const float side = area > 0.0f ? 1.0f : -1.0f;
 
-    draw.color_targets[0] = { gfx.hdr_target };
-    draw.depth_stencil_target = {};
-    draw.draw_to_backbuffer = false;
+    Vec2 uv;
+    const TextureID texture = Solid2DTexture(&uv);
+    const u32 first = Get2DVertexCount();
+    Vertex_PTC* v = Reserve2D((u32)((n - 2) * 3 + n * 6));
+    if (!v)
+        return;
 
-    CreateDrawCall("Console Draw Text", draw);
+    const u64 arena_pos = ArenaPos(&g_arena);
+    Vec2* inner = ArenaPushArray(&g_arena, n, Vec2);
+    Vec2* outer = ArenaPushArray(&g_arena, n, Vec2);
+    for (u64 i = 0; i < n; i++)
+    {
+        const Vec2& prev = points[(i + n - 1) % n];
+        const Vec2& cur  = points[i];
+        const Vec2& next = points[(i + 1) % n];
+        const Vec2 e0 = Normalize2D(cur.x - prev.x, cur.y - prev.y);
+        const Vec2 e1 = Normalize2D(next.x - cur.x, next.y - cur.y);
+        float dx = (e0.y + e1.y) * 0.5f * side;
+        float dy = -(e0.x + e1.x) * 0.5f * side;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 > 0.000001f)
+        {
+            const float inv = Min(1.0f / d2, 100.0f);
+            dx *= inv;
+            dy *= inv;
+        }
+        dx *= 0.5f;
+        dy *= 0.5f;
+        inner[i] = { cur.x - dx, cur.y - dy };
+        outer[i] = { cur.x + dx, cur.y + dy };
+    }
+
+    Color clear = color;
+    clear.a = 0.0f;
+    u32 at = 0;
+    for (u64 i = 1; i + 1 < n; i++)
+    {
+        v[at++] = { inner[0],     color, uv };
+        v[at++] = { inner[i],     color, uv };
+        v[at++] = { inner[i + 1], color, uv };
+    }
+    for (u64 i = 0; i < n; i++)
+    {
+        const u64 j = (i + 1) % n;
+        v[at++] = { inner[i], color, uv };
+        v[at++] = { outer[i], clear, uv };
+        v[at++] = { outer[j], clear, uv };
+        v[at++] = { inner[i], color, uv };
+        v[at++] = { outer[j], clear, uv };
+        v[at++] = { inner[j], color, uv };
+    }
+    ArenaPopTo(&g_arena, arena_pos);
+    Submit2D("2D Convex", first, texture, scissor);
+}
+
+//Polyline with mitered joins and a 1px feathered edge on both sides
+void DrawPolyline(ArrayView<const Vec2> points, float thickness, Color color, bool closed, const SimpleRect& scissor)
+{
+    const u64 n = points.count;
+    if (n < 2 || color.a <= 0.0f)
+        return;
+    float bx0, by0, bx1, by1;
+    Bounds2D(points, thickness + 2.0f, &bx0, &by0, &bx1, &by1);
+    if (!Visible2D(bx0, by0, bx1, by1, scissor))
+        return;
+    if (thickness < 1.0f)
+    {
+        //thin lines fade instead of getting thinner than a pixel
+        color.a *= Max(thickness, 0.0f);
+        thickness = 1.0f;
+    }
+    const u64 segments = closed ? n : n - 1;
+
+    Vec2 uv;
+    const TextureID texture = Solid2DTexture(&uv);
+    const u32 first = Get2DVertexCount();
+    Vertex_PTC* v = Reserve2D((u32)(segments * 18));
+    if (!v)
+        return;
+
+    const u64 arena_pos = ArenaPos(&g_arena);
+    Vec2* normals = ArenaPushArray(&g_arena, n, Vec2);
+    Vec2* offsets = ArenaPushArray(&g_arena, n, Vec2);
+    for (u64 i = 0; i < segments; i++)
+    {
+        const Vec2& a = points[i];
+        const Vec2& b = points[(i + 1) % n];
+        const Vec2 d = Normalize2D(b.x - a.x, b.y - a.y);
+        normals[i] = { d.y, -d.x };
+    }
+    for (u64 i = 0; i < n; i++)
+    {
+        if (!closed && (i == 0 || i == n - 1))
+        {
+            offsets[i] = normals[i == 0 ? 0 : n - 2];
+            continue;
+        }
+        const Vec2& n0 = normals[(i + segments - 1) % segments];
+        const Vec2& n1 = normals[i % segments];
+        float dx = (n0.x + n1.x) * 0.5f;
+        float dy = (n0.y + n1.y) * 0.5f;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 > 0.000001f)
+        {
+            const float inv = Min(1.0f / d2, 4.0f); //clamp sharp miters
+            dx *= inv;
+            dy *= inv;
+        }
+        offsets[i] = { dx, dy };
+    }
+
+    Color clear = color;
+    clear.a = 0.0f;
+    const float core = thickness * 0.5f;
+    const float fringe = core + 1.0f;
+    u32 at = 0;
+    for (u64 s = 0; s < segments; s++)
+    {
+        const Vec2& pa = points[s];
+        const Vec2& pb = points[(s + 1) % n];
+        const Vec2 oa = offsets[s];
+        const Vec2 ob = offsets[(s + 1) % n];
+        const Vec2 a_out  = { pa.x + oa.x * fringe, pa.y + oa.y * fringe };
+        const Vec2 a_top  = { pa.x + oa.x * core,   pa.y + oa.y * core   };
+        const Vec2 a_bot  = { pa.x - oa.x * core,   pa.y - oa.y * core   };
+        const Vec2 a_out2 = { pa.x - oa.x * fringe, pa.y - oa.y * fringe };
+        const Vec2 b_out  = { pb.x + ob.x * fringe, pb.y + ob.y * fringe };
+        const Vec2 b_top  = { pb.x + ob.x * core,   pb.y + ob.y * core   };
+        const Vec2 b_bot  = { pb.x - ob.x * core,   pb.y - ob.y * core   };
+        const Vec2 b_out2 = { pb.x - ob.x * fringe, pb.y - ob.y * fringe };
+        //outer fringe
+        v[at++] = { a_out, clear, uv }; v[at++] = { b_out, clear, uv }; v[at++] = { a_top, color, uv };
+        v[at++] = { a_top, color, uv }; v[at++] = { b_out, clear, uv }; v[at++] = { b_top, color, uv };
+        //core
+        v[at++] = { a_top, color, uv }; v[at++] = { b_top, color, uv }; v[at++] = { a_bot, color, uv };
+        v[at++] = { a_bot, color, uv }; v[at++] = { b_top, color, uv }; v[at++] = { b_bot, color, uv };
+        //inner fringe
+        v[at++] = { a_bot, color, uv }; v[at++] = { b_bot, color, uv }; v[at++] = { a_out2, clear, uv };
+        v[at++] = { a_out2, clear, uv }; v[at++] = { b_bot, color, uv }; v[at++] = { b_out2, clear, uv };
+    }
+    ArenaPopTo(&g_arena, arena_pos);
+    Submit2D("2D Polyline", first, texture, scissor);
+}
+
+void DrawLine(Vec2 a, Vec2 b, float thickness, Color color, const SimpleRect& scissor)
+{
+    //Axis aligned lines are pixel snapped rectangles so they stay crisp
+    if (a.x == b.x || a.y == b.y)
+    {
+        const float t = Max(thickness, 1.0f);
+        if (thickness < 1.0f)
+            color.a *= Max(thickness, 0.0f);
+        const float x0 = Min(a.x, b.x);
+        const float y0 = Min(a.y, b.y);
+        const float w  = fabsf(b.x - a.x);
+        const float h  = fabsf(b.y - a.y);
+        if (a.y == b.y)
+            DrawRect(MakeRect2D(floorf(x0 - t * 0.5f + 0.5f), floorf(y0 - t * 0.5f + 0.5f), floorf(w + t + 0.5f), floorf(t + 0.5f)), color, scissor);
+        else
+            DrawRect(MakeRect2D(floorf(x0 - t * 0.5f + 0.5f), floorf(y0 - t * 0.5f + 0.5f), floorf(t + 0.5f), floorf(h + t + 0.5f)), color, scissor);
+        return;
+    }
+    const Vec2 points[2] = { a, b };
+    DrawPolyline(CreateArrayView(points, 2), thickness, color, false, scissor);
+}
+
+static u32 ArcSegments(float radius, float angle)
+{
+    const u32 n = (u32)(fabsf(angle) / 6.2831853f * Clamp(radius * 1.5f, 12.0f, 96.0f));
+    return n < 3 ? 3 : n;
+}
+
+//Appends arc points to 'out' (arena array), returns the new count
+static u32 PathArc(Vec2* out, u32 at, Vec2 c, float r, float a0, float a1)
+{
+    const u32 segments = ArcSegments(r, a1 - a0);
+    for (u32 i = 0; i <= segments; i++)
+    {
+        const float a = a0 + (a1 - a0) * (float)i / (float)segments;
+        out[at++] = { c.x + cosf(a) * r, c.y + sinf(a) * r };
+    }
+    return at;
+}
+
+//radii: x = top left, y = top right, z = bottom right, w = bottom left
+static ArrayView<const Vec2> PathRoundedRect(float x, float y, float w, float h, Vec4 radii)
+{
+    const float max_r = Min(w, h) * 0.5f;
+    const float r[4] = { Min(radii.x, max_r), Min(radii.y, max_r), Min(radii.z, max_r), Min(radii.w, max_r) };
+    u32 cap = 4;
+    for (i32 i = 0; i < 4; i++)
+        cap += ArcSegments(r[i], 1.5707964f) + 1;
+    Vec2* path = ArenaPushArray(&g_arena, cap, Vec2);
+    const float pi = 3.14159265f;
+    u32 n = 0;
+    if (r[0] > 0) n = PathArc(path, n, { x + r[0],     y + r[0]     }, r[0], pi, pi * 1.5f);
+    else path[n++] = { x, y };
+    if (r[1] > 0) n = PathArc(path, n, { x + w - r[1], y + r[1]     }, r[1], pi * 1.5f, pi * 2.0f);
+    else path[n++] = { x + w, y };
+    if (r[2] > 0) n = PathArc(path, n, { x + w - r[2], y + h - r[2] }, r[2], 0.0f, pi * 0.5f);
+    else path[n++] = { x + w, y + h };
+    if (r[3] > 0) n = PathArc(path, n, { x + r[3],     y + h - r[3] }, r[3], pi * 0.5f, pi);
+    else path[n++] = { x, y + h };
+    return CreateArrayView((const Vec2*)path, (u64)n);
+}
+
+void DrawRectRounded(SimpleRect rect, Vec4 radii, Color color, const SimpleRect& scissor)
+{
+    const float x = Min(rect.left, rect.right);
+    const float y = Min(rect.top, rect.bot);
+    const float w = fabsf(rect.right - rect.left);
+    const float h = fabsf(rect.bot - rect.top);
+    if (w <= 0 || h <= 0 || color.a <= 0.0f)
+        return;
+    if (radii.x <= 0 && radii.y <= 0 && radii.z <= 0 && radii.w <= 0)
+    {
+        DrawRect(rect, color, scissor);
+        return;
+    }
+    if (!Visible2D(x - 1, y - 1, x + w + 1, y + h + 1, scissor))
+        return;
+    const u64 arena_pos = ArenaPos(&g_arena);
+    DrawConvexPolygon(PathRoundedRect(x, y, w, h, radii), color, scissor);
+    ArenaPopTo(&g_arena, arena_pos);
+}
+
+void DrawRectRoundedOutline(SimpleRect rect, float radius, float thickness, Color color, const SimpleRect& scissor)
+{
+    const float x = Min(rect.left, rect.right);
+    const float y = Min(rect.top, rect.bot);
+    const float w = fabsf(rect.right - rect.left);
+    const float h = fabsf(rect.bot - rect.top);
+    if (w <= 0 || h <= 0 || thickness <= 0)
+        return;
+    if (radius <= 0)
+    {
+        DrawRectOutline(rect, thickness, color, scissor);
+        return;
+    }
+    if (!Visible2D(x - thickness, y - thickness, x + w + thickness, y + h + thickness, scissor))
+        return;
+    //stroke centered on the inset path so the outline stays inside the rect
+    const float inset = thickness * 0.5f;
+    const float r = Max(radius - inset, 0.0f);
+    const u64 arena_pos = ArenaPos(&g_arena);
+    DrawPolyline(PathRoundedRect(x + inset, y + inset, w - inset * 2, h - inset * 2, { r, r, r, r }), thickness, color, true, scissor);
+    ArenaPopTo(&g_arena, arena_pos);
+}
+
+static ArrayView<const Vec2> PathCircle(Vec2 center, float radius)
+{
+    const u32 segments = ArcSegments(radius, 6.2831853f);
+    Vec2* path = ArenaPushArray(&g_arena, segments, Vec2);
+    for (u32 i = 0; i < segments; i++)
+    {
+        const float a = 6.2831853f * (float)i / (float)segments;
+        path[i] = { center.x + cosf(a) * radius, center.y + sinf(a) * radius };
+    }
+    return CreateArrayView((const Vec2*)path, (u64)segments);
+}
+
+void DrawCircle(Vec2 center, float radius, Color color, const SimpleRect& scissor)
+{
+    if (radius <= 0 || !Visible2D(center.x - radius - 1, center.y - radius - 1, center.x + radius + 1, center.y + radius + 1, scissor))
+        return;
+    const u64 arena_pos = ArenaPos(&g_arena);
+    DrawConvexPolygon(PathCircle(center, radius), color, scissor);
+    ArenaPopTo(&g_arena, arena_pos);
+}
+
+void DrawCircleOutline(Vec2 center, float radius, float thickness, Color color, const SimpleRect& scissor)
+{
+    const float pad = radius + thickness + 1;
+    if (radius <= 0 || !Visible2D(center.x - pad, center.y - pad, center.x + pad, center.y + pad, scissor))
+        return;
+    const u64 arena_pos = ArenaPos(&g_arena);
+    DrawPolyline(PathCircle(center, radius), thickness, color, true, scissor);
+    ArenaPopTo(&g_arena, arena_pos);
+}
+
+void DrawArc(Vec2 center, float radius, float angle0, float angle1, float thickness, Color color, const SimpleRect& scissor)
+{
+    if (radius <= 0)
+        return;
+    const u64 arena_pos = ArenaPos(&g_arena);
+    Vec2* path = ArenaPushArray(&g_arena, ArcSegments(radius, angle1 - angle0) + 1, Vec2);
+    const u32 n = PathArc(path, 0, center, radius, angle0, angle1);
+    DrawPolyline(CreateArrayView((const Vec2*)path, (u64)n), thickness, color, false, scissor);
+    ArenaPopTo(&g_arena, arena_pos);
+}
+
+//========================
+//          Text
+//========================
+
+//Decodes one UTF-8 codepoint starting at text[*i] and advances *i. Invalid bytes decode as '?'.
+u32 DecodeUtf8(const char* text, u64 len, u64* i)
+{
+    const u8* s = (const u8*)text;
+    const u8 c = s[*i];
+    u32 cp = c;
+    u64 extra = 0;
+    if (c < 0x80)       { extra = 0; }
+    else if (c >= 0xF0) { extra = 3; cp = c & 0x07; }
+    else if (c >= 0xE0) { extra = 2; cp = c & 0x0F; }
+    else if (c >= 0xC0) { extra = 1; cp = c & 0x1F; }
+    else                { (*i)++; return '?'; }
+    if (*i + extra >= len)
+    {
+        *i = len;
+        return '?';
+    }
+    for (u64 k = 1; k <= extra; k++)
+    {
+        const u8 cc = s[*i + k];
+        if ((cc & 0xC0) != 0x80)
+        {
+            *i += k;
+            return '?';
+        }
+        cp = (cp << 6) | (cc & 0x3F);
+    }
+    *i += extra + 1;
+    return cp;
+}
+
+static i32 GlyphAdvance(const CashFont* f, u32 codepoint)
+{
+    if (codepoint == '\t')
+        return f->GetGlyph(' ').advance_x * FONT_TAB_SPACES;
+    return f->GetGlyph(codepoint).advance_x;
+}
+
+//Emits glyph quads with the baseline at 'baseline', returns the advance in pixels
+static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec2 baseline, float scale, Color color, const SimpleRect& scissor)
+{
+    const float line_top = baseline.y - (float)f->info.ascender * scale;
+    const float line_bot = baseline.y - (float)f->info.descender * scale;
+    float pen = baseline.x;
+    const bool snap = IsNearZero(scale - 1.0f);
+    if (snap)
+    {
+        pen = floorf(pen + 0.5f);
+        baseline.y = floorf(baseline.y + 0.5f);
+    }
+    const float start = pen;
+    if (!Visible2D(pen, line_top, (float)gfx.window_size.x, line_bot, scissor) || color.a <= 0.0f)
+    {
+        //still report the advance for layout
+        for (u64 i = 0; i < text.count;)
+            pen += (float)GlyphAdvance(f, DecodeUtf8(text.data, text.count, &i)) * scale;
+        return pen - start;
+    }
+
+    const u32 first = Get2DVertexCount();
+    for (u64 i = 0; i < text.count;)
+    {
+        const u32 cp = DecodeUtf8(text.data, text.count, &i);
+        const Glyph& g = f->GetGlyph(cp);
+        const float advance = (float)GlyphAdvance(f, cp) * scale;
+        if (g.size.x > 0 && g.size.y > 0 && cp != '\t')
+        {
+            const float x0 = pen + (float)g.offset.x * scale;
+            const float y0 = baseline.y - (float)g.offset.y * scale;
+            const float x1 = x0 + (float)g.size.x * scale;
+            const float y1 = y0 + (float)g.size.y * scale;
+            if (Visible2D(x0, y0, x1, y1, scissor))
+            {
+                Vertex_PTC* v = Reserve2D(6);
+                if (!v)
+                    break;
+                Quad2D(v, x0, y0, x1, y1, color, g.uvs);
+            }
+        }
+        pen += advance;
+    }
+    Submit2D("2D Text", first, f->texture, scissor);
+    SetLast2DTexture(f->texture, f->white_uv);
+    return pen - start;
 }
 
 void DrawText(ArrayView<const char> string, Vec2 bot_left_p, Color color, FontID font, const SimpleRect& scissor)
 {
-    CashFont* f = s_fonts.TryGet(font);
-    VALIDATE_M(f, LogLevel_Warning, "Trying to draw text (%s) with non-existant font", string.data);
-    const i32 start_index = (i32)s_font.vertices.used;
-    size_t len = string.Bytes();
-    for (size_t i = 0; i < len; i++)
-    {
-        const char& c = string.data[i];
-        SimpleRect uv;
-        SimpleRect vert;
-        const Glyph& g = f->GetGlyph(c);
-
-        vert.left   = bot_left_p.x + g.offset.x;
-        vert.right  = vert.left + g.size.x;
-        vert.bot    = bot_left_p.y + (g.size.y - g.offset.y) - 2;
-        vert.top    = vert.bot - g.size.y;
-
-        // Advance the cursor for the next character
-        bot_left_p.x += g.advance_x;
-        uv = g.uvs;
-
-        const float uv_width    = uv.Width();
-        const float uv_height   = -uv.Height();//inverted since <0,0> is top
-        const float vert_width  = vert.Width();
-        const float vert_height = -vert.Height();//inverted since <0,0> is top
-
-        if (IsNearZero(uv_width) || IsNearZero(uv_height))
-            continue;
-
-        ASSERT(IsNearZero(uv_width * FONT_BITMAP_SIZE_X - vert_width));
-        ASSERT(IsNearZero(uv_height * FONT_BITMAP_SIZE_Y - vert_height));
-
-        const Vertex_PTC top_left  = { vert.TopLeft(),  color, uv.TopLeft() }; //0 Top Left
-        const Vertex_PTC bot_left  = { vert.BotLeft(),  color, uv.BotLeft() }; //1 Bot Left
-        const Vertex_PTC top_right = { vert.TopRight(), color, uv.TopRight() }; //2 Top Right
-        const Vertex_PTC bot_right = { vert.BotRight(), color, uv.BotRight() }; //3 Bot Right
-
-        Vertex_PTC verts[] = {
-            // First part of Quad
-            top_left,
-            bot_left,
-            top_right,
-
-            //Second part of quad
-            top_right,
-            bot_left,
-            bot_right,
-        };
-        s_font.vertices.Add(CreateArrayView(verts));
-    }
-    const i32 end_index = (i32)s_font.vertices.used;
-
-    DrawCallParams draw = {};
-    draw.pipeline = s_font.pipeline;
-    draw.bindings = {};
-    draw.bindings.vertex_buffer = s_font.vertex_buffer;
-    draw.bindings.read_textures.Add(f->texture);
-    draw.bindings.samplers.Add(gfx.common_sampler);
-
-    draw.vertex_index = start_index;
-    draw.vertex_length = end_index - start_index;
-    draw.scissor = scissor;
-
-    draw.color_actions[0] = { };
-    draw.depth_action = { };
-    draw.stencil_action = { };
-
-    //ShaderConstants_Blit2D uniform = {
-    //    .orthographic = gb_mat4_identity(),
-    //};
-    //UpdateUniform(s_console.uniform, CreateArrayView((u8*)&uniform, sizeof(uniform)), 0);
-    draw.uniforms.Add(s_font.uniform);
-
-
-    draw.color_targets[0] = { gfx.hdr_target };
-    draw.depth_stencil_target = {};
-    draw.draw_to_backbuffer = false;
-
-    CreateDrawCall("Console Draw Text", draw);
+    const CashFont* f = s_fonts.TryGet(font);
+    VALIDATE_M(f, LogLevel_Warning, "Trying to draw text (%.*s) with non-existant font", (i32)string.count, string.data);
+    //Matches the original console layout: baseline 2 pixels above the given position
+    DrawTextInternal(f, string, { bot_left_p.x, bot_left_p.y - 2.0f }, 1.0f, color, scissor);
 }
 
 void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& scissor, const char* fmt, ...)
@@ -1683,117 +2123,204 @@ void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& sciss
     DrawText(text, location, color, font, scissor);
 }
 
+float DrawStringTopLeft(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float scale)
+{
+    const CashFont* f = s_fonts.TryGet(font);
+    if (!f || !text.count)
+        return 0.0f;
+    const Vec2 baseline = { top_left.x, top_left.y + (float)f->info.ascender * scale };
+    return DrawTextInternal(f, text, baseline, scale, color, scissor);
+}
+
+struct GlyphBitmap {
+    u32 codepoint;
+    i32 width;
+    i32 height;
+    u8* coverage;   //width * height, frame arena
+};
 
 FontID CreateFont(const char* name, ArrayView<u8> font_data, u32 height_in_pixels)
 {
-    ColorI* temp_font_bitmap = (ColorI*)malloc(FONT_BITMAP_SIZE_BYTES);
-    memset(temp_font_bitmap, 0, FONT_BITMAP_SIZE_BYTES);
-    Defer{ free(temp_font_bitmap); };
+    FontParams params = {};
+    params.height_in_pixels = height_in_pixels;
+    return CreateFont(name, font_data, params);
+}
+
+FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& params)
+{
+    ZoneScoped;
+    const u32 first_char = Max(params.first_char, (u32)FONT_CHAR_START);
+    const u32 last_char  = Min(params.last_char, (u32)(FONT_CHAR_START + FONT_CHAR_COUNT - 1));
+    VALIDATE_VM(first_char <= last_char && params.height_in_pixels, {}, LogLevel_Error, "Invalid font params for %s", name);
+    const u32 glyph_count = last_char - first_char + 1;
+
+    FT_Library ft;
+    {
+        ZoneScopedN("Init FreeType");
+        VALIDATE_VM(!FT_Init_FreeType(&ft), {}, LogLevel_Error, "%s", "Failed to create FreeType Library");
+    }
+    Defer{ FT_Done_FreeType(ft); };
+    FT_Face face;
+    {
+        ZoneScopedN("FreeType New Memory Face");
+        VALIDATE_VM(!FT_New_Memory_Face(ft, font_data.data, (FT_Long)font_data.Bytes(), 0, &face), {}, LogLevel_Error, "%s", "Failed to create FreeType Memory Face");
+    }
+    Defer{ FT_Done_Face(face); };
+    {
+        ZoneScopedN("FreeType Set Pixel Faces");
+        VALIDATE_VM(!FT_Set_Pixel_Sizes(face, 0, params.height_in_pixels), {}, LogLevel_Error, "%s", "Failed to set Pixel Sizes");
+    }
 
     CashFont* f = s_fonts.CreateNew();
     VALIDATE_VM(f, {}, LogLevel_Error, "%s", "Failed to create new font");
-
-    stbrp_context pack_ctx;
-    stbrp_node pack_nodes[FONT_CHAR_COUNT];
-    stbrp_init_target(&pack_ctx, FONT_BITMAP_SIZE_X, FONT_BITMAP_SIZE_Y, pack_nodes, FONT_CHAR_COUNT);
-
-    FT_Library ft;
-    VALIDATE_VM(!FT_Init_FreeType(&ft), {}, LogLevel_Error, "%s", "Failed to create FreeType Library");
-    FT_Face face;
-    VALIDATE_VM(!FT_New_Memory_Face(ft, font_data.data, (FT_Long)font_data.Bytes(), 0, &face), {}, LogLevel_Error, "%s", "Failed to create FreeType Memory Face");
-    VALIDATE_VM(!FT_Set_Pixel_Sizes(face, 0, height_in_pixels), {}, LogLevel_Error, "%s", "Failed to set Pixel Sizes");
-
-    f->info.ascender = (face->size->metrics.ascender >> 6);
-    f->info.descender = (face->size->metrics.descender >> 6);
-    f->info.size.x = (face->size->metrics.max_advance >> 6);
-    f->info.size.y = height_in_pixels;
+    f->first_char = first_char;
+    f->last_char = last_char;
+    f->info.ascender = (i32)(face->size->metrics.ascender >> 6);
+    f->info.descender = (i32)(face->size->metrics.descender >> 6);
+    f->info.line_height = (i32)(face->size->metrics.height >> 6);
+    f->info.size.x = (i32)(face->size->metrics.max_advance >> 6);
+    f->info.size.y = (i32)params.height_in_pixels;
     f->info.is_mono_space = FT_IS_FIXED_WIDTH(face);
 
-    stbrp_rect rects[FONT_CHAR_COUNT] = {};
-    const i32 pad = 1;
-    FT_Int32 flags = FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_LCD;
-#if _DEBUG
-    flags |= FT_LOAD_PEDANTIC;
-#endif
-    for (i32 i = 0; i < FONT_CHAR_COUNT; i++)
+    //Rasterize every glyph once into the frame arena. The coverage is the average of
+    //the LCD subpixels (same look as before, single channel).
+    const u64 arena_pos = ArenaPos(&g_arena);
+    Defer{ ArenaPopTo(&g_arena, arena_pos); };
+    GlyphBitmap* bitmaps = ArenaPushArray(&g_arena, glyph_count, GlyphBitmap);
+    const FT_Int32 flags = FT_LOAD_FORCE_AUTOHINT | FT_LOAD_TARGET_LCD;
+    u64 total_area = 0;
     {
-        const i32 codepoint = FONT_CHAR_START + i;
-        VALIDATE_VM(!FT_Load_Char(face, codepoint, flags), {}, LogLevel_Error, "Failed to load char %i", codepoint);
-
-        rects[i].id = codepoint;
-        rects[i].w = (face->glyph->bitmap.width / 3) + pad;
-        rects[i].h = face->glyph->bitmap.rows + pad;
-    }
-    stbrp_pack_rects(&pack_ctx, rects, FONT_CHAR_COUNT);
-
-    flags |= FT_LOAD_RENDER;
-    for (i32 i = 0; i < FONT_CHAR_COUNT; i++)
-    {
-        const i32         codepoint = FONT_CHAR_START + i;
-        const stbrp_rect& rect = rects[i];
-        ASSERT(rect.id == codepoint);
-        if (!rect.was_packed)
-            continue;
-
-        VALIDATE_VM(!FT_Load_Char(face, codepoint, flags), {}, LogLevel_Error, "Failed to load char %i", codepoint);
-        if (face->glyph->format != FT_GLYPH_FORMAT_BITMAP)
+        ZoneScopedN("Load Glyphs");
+        const char* zone_text = ArenaPush(&g_arena, "Glyph Count: %i", glyph_count);
+        ZoneText(zone_text, strlen(zone_text));
+        for (u32 i = 0; i < glyph_count; i++)
         {
-            FAIL;
-            FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL);
-        }
-        const FT_Bitmap& bmp = face->glyph->bitmap;
+            const u32 codepoint = first_char + i;
+            GlyphBitmap& bm = bitmaps[i];
+            bm.codepoint = codepoint;
+            if (FT_Load_Char(face, codepoint, flags))
+                continue;
+            if (params.bold)
+                FT_GlyphSlot_Embolden(face->glyph);
+            if (face->glyph->format != FT_GLYPH_FORMAT_BITMAP && FT_Render_Glyph(face->glyph, FT_RENDER_MODE_LCD))
+                continue;
 
-        const u32 dest_x = rect.x;
-        const u32 dest_y = rect.y;
-        const u32 src_x = 0;
-        const u32 src_y = 0;
-        const u32 char_pix_width = rect.w - pad;
-        const u32 char_pix_height = rect.h - pad;
-        for (u32 row = 0; row < char_pix_height; ++row)
-        {
-            for (u32 col = 0; col < char_pix_width; ++col)
+            const FT_Bitmap& bmp = face->glyph->bitmap;
+            const bool lcd = bmp.pixel_mode == FT_PIXEL_MODE_LCD;
+            bm.width = (i32)(lcd ? bmp.width / 3 : bmp.width);
+            bm.height = (i32)bmp.rows;
+
+            Glyph& g = f->char_data[codepoint - FONT_CHAR_START];
+            g.size = { bm.width, bm.height };
+            g.offset = { face->glyph->bitmap_left, face->glyph->bitmap_top };
+            // Advance is stored in 1/64th of a pixel, so bitshift right by 6 to get true pixels
+            g.advance_x = (i32)(face->glyph->advance.x >> 6);
+
+            if (bm.width <= 0 || bm.height <= 0 || !bmp.buffer)
+                continue;
+            bm.coverage = ArenaPushArray(&g_arena, (u64)bm.width * (u64)bm.height, u8);
+            for (i32 row = 0; row < bm.height; row++)
             {
-                const u32 dest_pix_index = ((dest_y + row) * FONT_BITMAP_SIZE_X) + (dest_x + col);
-                const u32 src_pix_index = ((src_y + row) * bmp.pitch) + ((src_x + col) * 3);
-                const u32 src_byte_index = src_pix_index * 3;
-
-                u32 r = 0;
-                u32 g = 0;
-                u32 b = 0;
-                if (bmp.buffer)
+                const u8* src = bmp.buffer + (i64)row * bmp.pitch;
+                u8* dst = bm.coverage + (i64)row * bm.width;
+                for (i32 col = 0; col < bm.width; col++)
                 {
-                    r = bmp.buffer[src_pix_index + 0];
-                    g = bmp.buffer[src_pix_index + 1];
-                    b = bmp.buffer[src_pix_index + 2];
+                    if (lcd)
+                        dst[col] = (u8)(((u32)src[col * 3 + 0] + src[col * 3 + 1] + src[col * 3 + 2]) / 3);
+                    else if (bmp.pixel_mode == FT_PIXEL_MODE_GRAY)
+                        dst[col] = src[col];
+                    else if (bmp.pixel_mode == FT_PIXEL_MODE_MONO)
+                        dst[col] = (u8)((src[col >> 3] & (0x80 >> (col & 7))) ? 255 : 0);
                 }
+            }
+            total_area += (u64)(bm.width + 1) * (u64)(bm.height + 1);
+        }
+    }
 
-                ColorI& dest = temp_font_bitmap[dest_pix_index];
-                dest.a = (u8)((r + g + b) / 3);
+    //Pack into the smallest square atlas that fits everything (last rect is the white block)
+    const u32 rect_count = glyph_count + 1;
+    stbrp_rect* rects = ArenaPushArray(&g_arena, rect_count, stbrp_rect);
+    i32 atlas_size = 64;
+    while ((u64)atlas_size * (u64)atlas_size < total_area + total_area / 4 && atlas_size < FONT_MAX_ATLAS_SIZE)
+        atlas_size *= 2;
+    for (;;)
+    {
+        for (u32 i = 0; i < glyph_count; i++)
+        {
+            rects[i].id = (i32)i;
+            rects[i].w = bitmaps[i].coverage ? bitmaps[i].width + 1 : 0;
+            rects[i].h = bitmaps[i].coverage ? bitmaps[i].height + 1 : 0;
+        }
+        rects[glyph_count].id = (i32)glyph_count;
+        rects[glyph_count].w = FONT_WHITE_BLOCK + 1;
+        rects[glyph_count].h = FONT_WHITE_BLOCK + 1;
+
+        const u64 node_pos = ArenaPos(&g_arena);
+        stbrp_node* nodes = ArenaPushArray(&g_arena, atlas_size, stbrp_node);
+        stbrp_context pack_ctx;
+        stbrp_init_target(&pack_ctx, atlas_size, atlas_size, nodes, atlas_size);
+        const bool all_packed = stbrp_pack_rects(&pack_ctx, rects, (i32)rect_count) == 1;
+        ArenaPopTo(&g_arena, node_pos);
+        if (all_packed || atlas_size >= FONT_MAX_ATLAS_SIZE)
+        {
+            if (!all_packed)
+                Log("CashRendering", LogLevel_Warning, "Font %s (%upx) does not fit in a %i atlas, some glyphs are missing", name, params.height_in_pixels, atlas_size);
+            break;
+        }
+        atlas_size *= 2;
+    }
+
+    const u64 atlas_bytes = (u64)atlas_size * (u64)atlas_size * sizeof(ColorI);
+    ColorI* atlas = (ColorI*)calloc(1, atlas_bytes);
+    if (!atlas)
+    {
+        Log("CashRendering", LogLevel_Error, "Failed to allocate font atlas for %s", name);
+        s_fonts.Erase(f->data_id);
+        return {};
+    }
+    Defer{ free(atlas); };
+    const float inv = 1.0f / (float)atlas_size;
+    for (u32 i = 0; i < rect_count; i++)
+    {
+        const stbrp_rect& r = rects[i];
+        if (!r.was_packed || r.w == 0)
+            continue;
+        if (i == glyph_count)
+        {
+            for (i32 y = 0; y < FONT_WHITE_BLOCK; y++)
+                for (i32 x = 0; x < FONT_WHITE_BLOCK; x++)
+                {
+                    ColorI& dest = atlas[(r.y + y) * atlas_size + (r.x + x)];
+                    dest.r = dest.g = dest.b = dest.a = 255;
+                }
+            f->white_uv = { (float)(r.x + FONT_WHITE_BLOCK / 2) * inv, (float)(r.y + FONT_WHITE_BLOCK / 2) * inv };
+            continue;
+        }
+        const GlyphBitmap& bm = bitmaps[i];
+        for (i32 y = 0; y < bm.height; y++)
+        {
+            for (i32 x = 0; x < bm.width; x++)
+            {
+                ColorI& dest = atlas[(r.y + y) * atlas_size + (r.x + x)];
                 dest.r = dest.g = dest.b = 255;
+                dest.a = bm.coverage[y * bm.width + x];
             }
         }
-
-        Glyph& g = f->GetGlyph(codepoint);
-        g.size.x = char_pix_width;
-        g.size.y = char_pix_height;
-        g.offset.x = face->glyph->bitmap_left;
-        g.offset.y = face->glyph->bitmap_top;
-        // Advance is stored in 1/64th of a pixel, so bitshift right by 6 to get true pixels
-        g.advance_x = (face->glyph->advance.x >> 6);
-        const i32 height = face->glyph->metrics.height >> 6;
-        const i32 b_y = face->glyph->bitmap_top;
-
-        g.uvs.left  = float(dest_x) / FONT_BITMAP_SIZE_X;
-        g.uvs.top   = float(dest_y) / FONT_BITMAP_SIZE_Y;
-        g.uvs.right = float(dest_x + char_pix_width) / FONT_BITMAP_SIZE_X;
-        g.uvs.bot   = float(dest_y + char_pix_height) / FONT_BITMAP_SIZE_Y;
+        Glyph& g = f->char_data[bm.codepoint - FONT_CHAR_START];
+        g.uvs.left  = (float)r.x * inv;
+        g.uvs.top   = (float)r.y * inv;
+        g.uvs.right = (float)(r.x + bm.width) * inv;
+        g.uvs.bot   = (float)(r.y + bm.height) * inv;
+    }
+    //glyphs that did not fit are not drawn
+    for (u32 i = 0; i < glyph_count; i++)
+    {
+        if (!rects[i].was_packed)
+            f->char_data[bitmaps[i].codepoint - FONT_CHAR_START].size = {};
     }
 
-    FT_Done_Face(face);
-    FT_Done_FreeType(ft);
-
     TextureParams tp = {
-        .size = { FONT_BITMAP_SIZE_X, FONT_BITMAP_SIZE_Y, 0 },
+        .size = { atlas_size, atlas_size, 0 },
         .msaa_samples = 1,
         .mip_count = 1,
 
@@ -1802,24 +2329,37 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, u32 height_in_pixel
         .type = TextureType_Texture,
         .update = TextureUpdateType_Immutable,
     };
-    ArrayView<u8> font_bitmap_byte_view = CreateArrayView((u8*)temp_font_bitmap, FONT_BITMAP_SIZE_BYTES);
-    f->texture = CreateTextureAndUpload(name, tp, font_bitmap_byte_view);
-
+    f->texture = CreateTextureAndUpload(name, tp, CreateArrayView((u8*)atlas, atlas_bytes));
     return f->data_id;
+}
+
+void DeleteFont(FontID& id)
+{
+    CashFont* f = s_fonts.TryGet(id);
+    if (!f)
+        return;
+    if (s_2d.last_texture == f->texture)
+        s_2d.last_texture = {};
+    DeleteTexture(f->texture);
+    s_fonts.Erase(id);
+    id = {};
 }
 
 void FontRenderUpdate()
 {
     ZoneScoped;
     //Upload data to gpu
-    if (s_font.vertices.used)
+    const u32 count = Get2DVertexCount();
+    if (count)
     {
-        ZoneScopedN("Uploading font vertices");
-        GpuBufferUpload(s_font.vertex_buffer, s_font.vertices);
+        ZoneScopedN("Uploading 2D vertices");
+        GpuBufferUpload(s_2d.vertex_buffer, s_2d.vertices.data, count, sizeof(Vertex_PTC));
     }
     {
-        ZoneScopedN("Clearing font vertices");
-        s_font.vertices.Clear();
+        ZoneScopedN("Clearing 2D vertices");
+        ArenaClear(&s_2d.vertices);
+        s_2d.last_texture = {};
+        s_2d.warned_full = false;
     }
 }
 
@@ -1836,23 +2376,43 @@ i32 CalcFontWidth(FontID id, u64 count, const char* s)
     VALIDATE_VM(f, 0, LogLevel_Error, "Failed to get font: %i", id.e);
 
     i32 width = 0;
-    for (const char* c = s; *c; c++)
-        width += f->GetGlyph(*c).advance_x;
+    for (u64 i = 0; i < count && s[i];)
+        width += GlyphAdvance(f, DecodeUtf8(s, count, &i));
     return width;
 }
 
 const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
 {
     const CashFont* f = s_fonts.TryGet(id);
+    VALIDATE_VM(f, nullptr, LogLevel_Error, "Failed to get font: %i", id.e);
 
+    const u64 len = strlen(s);
     float width = 0;
-    for (const char* c = s; *c; c++)
+    for (u64 i = 0; i < len;)
     {
-        width += f->GetGlyph(*c).advance_x;
+        const u64 at = i;
+        width += (float)GlyphAdvance(f, DecodeUtf8(s, len, &i));
         if (width > pixel_loc)
-            return c;
+            return s + at;
     }
     return nullptr;
+}
+
+u64 FontGetIndexAtX(FontID id, ArrayView<const char> text, float x)
+{
+    const CashFont* f = s_fonts.TryGet(id);
+    if (!f || x <= 0.0f)
+        return 0;
+    float pen = 0.0f;
+    for (u64 i = 0; i < text.count;)
+    {
+        const u64 at = i;
+        const float advance = (float)GlyphAdvance(f, DecodeUtf8(text.data, text.count, &i));
+        if (x < pen + advance * 0.5f)
+            return at;
+        pen += advance;
+    }
+    return text.count;
 }
 
 
@@ -1862,17 +2422,99 @@ const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
 //========================
 
 
-IdArray<DrawCall, DrawID> s_draws;
+//Draw calls are recorded in submission order into an arena that is cleared after RenderDrawCalls()
+static Arena s_draws = {};
+static u64 s_draw_count = 0;
+
+static DrawCall* GetDrawCalls()
+{
+    return (DrawCall*)s_draws.data;
+}
+
+static bool SameBindings(const Bindings& a, const Bindings& b)
+{
+    if (a.vertex_buffer != b.vertex_buffer || a.index_buffer != b.index_buffer)
+        return false;
+    if (a.read_textures.used != b.read_textures.used || a.samplers.used != b.samplers.used)
+        return false;
+    for (u64 i = 0; i < a.read_textures.used; i++)
+        if (a.read_textures[i] != b.read_textures[i])
+            return false;
+    for (u64 i = 0; i < a.samplers.used; i++)
+        if (a.samplers[i] != b.samplers[i])
+            return false;
+    return true;
+}
+
+static bool SameTargets(const DrawCallParams& a, const DrawCallParams& b)
+{
+    if (a.draw_to_backbuffer != b.draw_to_backbuffer)
+        return false;
+    if (a.draw_to_backbuffer)
+        return true;
+    for (i32 i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        if (a.color_targets[i] != b.color_targets[i])
+            return false;
+    return a.depth_stencil_target == b.depth_stencil_target;
+}
+
+//True when the draw call wants an attachment cleared (so it needs its own render pass)
+static bool NeedsClear(const DrawCallParams& p)
+{
+    for (i32 i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
+        if (p.color_actions[i].clear_on_load && (p.draw_to_backbuffer ? i == 0 : p.color_targets[i].IsValid()))
+            return true;
+    const bool has_depth = p.draw_to_backbuffer || p.depth_stencil_target.IsValid();
+    return has_depth && (p.depth_action.clear_on_load || p.stencil_action.clear_on_load) && !p.draw_to_backbuffer;
+}
+
+static bool SameScissor(const SimpleRect& a, const SimpleRect& b)
+{
+    return a.left == b.left && a.bot == b.bot && a.right == b.right && a.top == b.top;
+}
+
+//A draw call can be folded into the previous one when everything matches and its
+//vertices directly follow the previous range. 2D drawing relies on this for batching.
+static bool CanAppendDrawCall(const DrawCallParams& prev, const DrawCallParams& next)
+{
+    if (prev.pipeline != next.pipeline || prev.bindings.index_buffer.IsValid() || NeedsClear(next))
+        return false;
+    if (prev.vertex_index + prev.vertex_length != next.vertex_index)
+        return false;
+    if (!SameScissor(prev.scissor, next.scissor) || !SameTargets(prev, next) || !SameBindings(prev.bindings, next.bindings))
+        return false;
+    if (prev.uniforms.used != next.uniforms.used)
+        return false;
+    for (u64 i = 0; i < prev.uniforms.used; i++)
+        if (prev.uniforms[i] != next.uniforms[i])
+            return false;
+    return true;
+}
 
 bool CreateDrawCall(const char* name, const DrawCallParams& params)
 {
     ZoneScoped;
-    DrawCall* draw = s_draws.CreateNew();
+    if (!s_draws.data)
+        s_draws = ArenaAlloc(Mebibytes(256));
+
+    if (s_draw_count)
+    {
+        DrawCall& last = GetDrawCalls()[s_draw_count - 1];
+        if (CanAppendDrawCall(last.params, params))
+        {
+            last.params.vertex_length += params.vertex_length;
+            return true;
+        }
+    }
+
+    DrawCall* draw = (DrawCall*)ArenaPush(&s_draws, sizeof(DrawCall), alignof(DrawCall));
     VALIDATE_V(draw, false);
+    new (draw) DrawCall();
+    s_draw_count++;
+    draw->data_id = DrawID((u32)s_draw_count);
     draw->name.CopyReplaceFrom(name);
     draw->params = params;
 
-    //TODO(CSH): Remove the constant delete and new allocations and create something more static
     //Copy uniforms to the draw call
     static_assert(SG_MAX_UNIFORMBLOCK_BINDSLOTS >= MAX_SHADER_UNIFORMS);
     draw->params.uniforms.used = 0;
@@ -1904,7 +2546,6 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params)
 //    General Render
 //========================
 
-//TODO(CSH): How do we do scissor rects!?
 void RenderDrawCalls()
 {
     ZoneScoped;
@@ -1914,64 +2555,89 @@ void RenderDrawCalls()
     sg_swapchain swapchain = {};
     SysGetRenderSwapchain(&swapchain);
 
-    foreach(draw, s_draws)
+    //Consecutive draw calls with the same attachments share one render pass
+    bool pass_open = false;
+    DrawCallParams pass_params = {};
+    Vec2I pass_size = {};
+    bool pass_scissored = false;
+
+    DrawCall* draws = GetDrawCalls();
+    for (u64 draw_index = 0; draw_index < s_draw_count; draw_index++)
     {
+        DrawCall* draw = &draws[draw_index];
         const DrawCallParams& params = draw->params;
         const GfxPipeline* pipe = GetPipeline(params.pipeline);
         const Bindings& bind = params.bindings;
         GfxGpuBuffer* vert = GetGpuBuffer(bind.vertex_buffer);
         ASSERT(vert);
         GfxGpuBuffer* ind = GetGpuBuffer(bind.index_buffer);
-        if (!vert)
+        if (!vert || !pipe)
         {
-            DebugPrint("No Vertex buffer bound to draw, skipping: %s", draw->name.data);
+            DebugPrint("No Vertex buffer or pipeline bound to draw, skipping: %s", draw->name.data);
             continue;
         }
 
-        sg_pass pass = {};
-        pass.compute = false;
-        //Set Actions
-        //color
-        static_assert(SG_MAX_COLOR_ATTACHMENTS == MAX_COLOR_ATTACHMENTS);
-        for (i32 i = 0; i < SG_MAX_COLOR_ATTACHMENTS; i++)
+        if (!pass_open || !SameTargets(pass_params, params) || NeedsClear(params))
         {
-            pass.action.colors[i].load_action = params.color_actions[i].clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
-            pass.action.colors[i].store_action = _SG_STOREACTION_DEFAULT;
-            pass.action.colors[i].clear_value = ToSokol(params.color_actions[i].clear_color);
-        }
-        //depth
-        pass.action.depth.load_action = params.depth_action.clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
-        pass.action.depth.store_action = _SG_STOREACTION_DEFAULT;
-        pass.action.depth.clear_value = params.depth_action.clear_value;
-        //stencil
-        pass.action.stencil.load_action = params.stencil_action.clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
-        pass.action.stencil.store_action = _SG_STOREACTION_DEFAULT;
-        pass.action.stencil.clear_value = params.stencil_action.clear_value;
+            if (pass_open)
+                sg_end_pass();
 
-        //Bind Attachments
-        if (params.draw_to_backbuffer)
-        {
-            //Backbuffer Render Target
-            pass.swapchain = swapchain;
-        }
-        else
-        {
-            //Offscreen Render Target
+            sg_pass pass = {};
+            pass.compute = false;
+            //Set Actions
+            //color
+            static_assert(SG_MAX_COLOR_ATTACHMENTS == MAX_COLOR_ATTACHMENTS);
             for (i32 i = 0; i < SG_MAX_COLOR_ATTACHMENTS; i++)
             {
-                GfxTexture* t = GetTexture(params.color_targets[i]);
-                if (t)
-                    pass.attachments.colors[i] = t->write_view;
-
-                //pass.attachments.resolves; //NOTE(CSH): Unsure what the point of this is
+                pass.action.colors[i].load_action = params.color_actions[i].clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
+                pass.action.colors[i].store_action = _SG_STOREACTION_DEFAULT;
+                pass.action.colors[i].clear_value = ToSokol(params.color_actions[i].clear_color);
             }
-            GfxTexture* depth_texture = GetTexture(params.depth_stencil_target);
-            if (depth_texture)
-                pass.attachments.depth_stencil = depth_texture->write_view;
-        }
+            //depth
+            pass.action.depth.load_action = params.depth_action.clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
+            pass.action.depth.store_action = _SG_STOREACTION_DEFAULT;
+            pass.action.depth.clear_value = params.depth_action.clear_value;
+            //stencil
+            pass.action.stencil.load_action = params.stencil_action.clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
+            pass.action.stencil.store_action = _SG_STOREACTION_DEFAULT;
+            pass.action.stencil.clear_value = params.stencil_action.clear_value;
 
-        pass.label = draw->name.data;
-        sg_begin_pass(&pass);
+            //Bind Attachments
+            pass_size = {};
+            if (params.draw_to_backbuffer)
+            {
+                //Backbuffer Render Target
+                pass.swapchain = swapchain;
+                pass_size = { swapchain.width, swapchain.height };
+            }
+            else
+            {
+                //Offscreen Render Target
+                for (i32 i = 0; i < SG_MAX_COLOR_ATTACHMENTS; i++)
+                {
+                    GfxTexture* t = GetTexture(params.color_targets[i]);
+                    if (t)
+                    {
+                        pass.attachments.colors[i] = t->write_view;
+                        if (!pass_size.x)
+                            pass_size = { t->params.size.x, t->params.size.y };
+                    }
+                }
+                GfxTexture* depth_texture = GetTexture(params.depth_stencil_target);
+                if (depth_texture)
+                {
+                    pass.attachments.depth_stencil = depth_texture->write_view;
+                    if (!pass_size.x)
+                        pass_size = { depth_texture->params.size.x, depth_texture->params.size.y };
+                }
+            }
+
+            pass.label = draw->name.data;
+            sg_begin_pass(&pass);
+            pass_open = true;
+            pass_params = params;
+            pass_scissored = false;
+        }
 
         sg_apply_pipeline(pipe->pipeline);
         sg_bindings sb = {};
@@ -1993,7 +2659,6 @@ void RenderDrawCalls()
         }
         for (i32 i = 0; i < bind.samplers.used; i++)
         {
-            StaticArray<SamplerID, MAX_SHADER_SAMPLERS> samplers = {};
             if (bind.samplers[i].IsValid())
             {
                 GfxSampler* s = GetSampler(bind.samplers[i]);
@@ -2006,8 +2671,6 @@ void RenderDrawCalls()
                 sb.samplers[i] = s->sampler;
             }
         }
-
-        sb.samplers[SG_MAX_SAMPLER_BINDSLOTS] = {};
         sg_apply_bindings(&sb);
 
         //Constant Buffer / Uniforms
@@ -2022,35 +2685,48 @@ void RenderDrawCalls()
                 FAIL;
                 continue;
             }
-            if (u->slot < 0 && u->slot >= MAX_SHADER_UNIFORMS)
+            if (u->slot < 0 || u->slot >= MAX_SHADER_UNIFORMS)
             {
                 DebugPrint("Error: Invalid slot: %i", u->slot);
                 FAIL;
                 continue;
             }
-            //ASSERT(u->slot >= 0 && u->slot < MAX_SHADER_UNIFORMS);
             const sg_range range = { .ptr = u->data, .size = u->size };
             sg_apply_uniforms(u->slot, &range);
         }
 
+        //Scissor rects use a bottom left origin: left/bot is the corner, right/top the opposite one.
+        //An all zero rect means no scissor. Scissor state persists inside a pass, so draws without
+        //a scissor reset it to the whole target when an earlier draw in the same pass set one.
         if (!IsNearZero(params.scissor.left)    ||
             !IsNearZero(params.scissor.bot)     ||
             !IsNearZero(params.scissor.right)   ||
             !IsNearZero(params.scissor.top))
         {
             const SimpleRect& r = params.scissor;
-            sg_apply_scissor_rectf(r.left, r.bot, r.Width(), r.Height(), false);
+            const float x0 = Min(r.left, r.right);
+            const float y0 = Min(r.bot, r.top);
+            const float w = Max(fabsf(r.Width()), 0.0f);
+            const float h = Max(fabsf(r.Height()), 0.0f);
+            sg_apply_scissor_rectf(x0, y0, w, h, false);
+            pass_scissored = true;
+        }
+        else if (pass_scissored)
+        {
+            sg_apply_scissor_rect(0, 0, pass_size.x, pass_size.y, false);
+            pass_scissored = false;
         }
 
         ASSERT(!params.bindings.index_buffer.IsValid());//not implemented yet
-        //sg_draw_ex(0, params.vertex_length, 1, params.vertex_index, 0);
         sg_draw(params.vertex_index, params.vertex_length, 1);
 
+        draw->~DrawCall();
+    }
+    if (pass_open)
         sg_end_pass();
 
-        s_draws.Erase(draw->data_id);
-    }
-    ASSERT(s_draws.IsEmpty());
+    ArenaClear(&s_draws);
+    s_draw_count = 0;
 }
 
 bool RenderInitSokol()
@@ -2109,7 +2785,7 @@ void UpdateBackbuffers()
     }
 }
 
-bool CashRenderInit(ArrayView<const ArrayView<const u8>> app_icons)
+bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons)
 {
     SDL_Init(SDL_INIT_VIDEO);
 
@@ -2139,7 +2815,7 @@ bool CashRenderInit(ArrayView<const ArrayView<const u8>> app_icons)
 
 
     u32 window_flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
-    gfx.window = SDL_CreateWindow("Quool Tool", gfx.window_size.x, gfx.window_size.y, window_flags);
+    gfx.window = SDL_CreateWindow(app_name, gfx.window_size.x, gfx.window_size.y, window_flags);
     if (!gfx.window)
     {
         DebugPrint("Failed to create window");
@@ -2395,7 +3071,7 @@ void CashRenderUpdate(double delta_time)
 
     ShaderConstants_Blit2D uniform;
     Get2DMatrix(uniform.orthographic);
-    UpdateUniform(s_font.uniform, CreateArrayView((u8*)&uniform, sizeof(uniform)), 0);
+    UpdateUniform(s_2d.uniform, CreateArrayView((u8*)&uniform, sizeof(uniform)), 0);
 
     {
         ZoneScopedN("ImGui SDL3 New Frame");
@@ -2532,9 +3208,11 @@ void CashRender()
 #if 1
         pass.compute = false;
 
-        pass.action.colors[0].load_action = SG_LOADACTION_LOAD;
+        //First pass of the frame on hdr_target, so it clears the target.
+        //Draw calls (2D, console) are rendered after this on top of ImGui.
+        pass.action.colors[0].load_action = SG_LOADACTION_CLEAR;
         pass.action.colors[0].store_action = SG_STOREACTION_STORE;
-        pass.action.colors[0].clear_value = { 0.0f, 0.0f, 0.0f, 1.0f };
+        pass.action.colors[0].clear_value = ToSokol(gfx.clear_color);
         pass.attachments.colors[0] = GetTexture(gfx.hdr_target)->write_view;
         pass.swapchain;
         pass.label = "ImGui Render Pass";

@@ -1638,6 +1638,8 @@ void OSCommitMemory(void* p, u64 bytes)
 
 bool OSFreeMemory(void* p, u64 bytes)
 {
+    //NOTE(CSH): MEM_RELEASE requires a size of 0 (releases the whole reservation)
+    UNUSED(bytes);
     BOOL success = VirtualFree(p, bytes, MEM_RELEASE);
     DebugPrint("VirtualFree: %s", success ? "succeeded" : "failed");
     return success;

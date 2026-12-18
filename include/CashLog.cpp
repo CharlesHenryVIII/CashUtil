@@ -60,7 +60,7 @@ void Log(const char* category, LogLevel level, const char* fmt, ...)
     va_list list;
     va_start(list, fmt);
     char format_string[4096] = {};
-    Sprintf(format_string, arrsize(format_string), fmt, list);
+    SprintfArgs(format_string, arrsize(format_string), fmt, list);
     va_end(list);
 
     LogInternal(category, level, format_string);

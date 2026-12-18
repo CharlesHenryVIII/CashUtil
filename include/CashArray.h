@@ -111,8 +111,9 @@ struct IdArray
 
         if (id.index >= committed_memory_until_index)
         {
-            const u32 requested_size = committed_memory_until_index * sizeof(T) + PAGESIZE;
-            CommitMoreMemory(requested_size);
+            //Grow by at least one element (sizeof(T) can be bigger than a page), doubling to keep commits rare
+            const u64 wanted = Clamp((u64)committed_memory_until_index * 2, (u64)id.index + 1, (u64)max_elements);
+            CommitMoreMemory(wanted * sizeof(T));
         }
 
         new (&data[id.index]) T();
@@ -217,11 +218,12 @@ struct IdArray
     }
 
  private:
-        void CommitMoreMemory(u32 requested_size)
+        void CommitMoreMemory(u64 requested_size)
         {
-            _IdArrayCommit(data, requested_size);
-            const u16 page_count = (u16)ceil(float(requested_size) / PAGESIZE);
-            committed_memory_until_index = (page_count * PAGESIZE) / sizeof(T);
+            const u64 page_count = (requested_size + PAGESIZE - 1) / PAGESIZE;
+            const u64 bytes = page_count * PAGESIZE;
+            _IdArrayCommit(data, bytes);
+            committed_memory_until_index = (u16)Min(bytes / sizeof(T), (u64)max_elements);
         }
 public:
 

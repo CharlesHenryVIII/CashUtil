@@ -51,7 +51,7 @@ enum CashRenderBackend : u32 {
 };
 ENUMOPS_PURE(CashRenderBackend);
 
-bool CashRenderInit(ArrayView<const ArrayView<const u8>> app_icons);
+bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons);
 void CashRenderUpdate(double delta_time);
 void CashRenderDestroy();
 void CashRender();
@@ -795,25 +795,85 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params);
 
 #define FONT_CHAR_START 32
 #define FONT_CHAR_FINAL_INDEX 1586
-#define FONT_CHAR_COUNT (FONT_CHAR_FINAL_INDEX - FONT_CHAR_START)
+#define FONT_CHAR_COUNT (FONT_CHAR_FINAL_INDEX - FONT_CHAR_START) //codepoints [FONT_CHAR_START, FONT_CHAR_FINAL_INDEX)
 
 DATAID_TYPE(FontID);
 struct FontInfo {
     Vec2I size = {};
-    i32 ascender = 0;
-    i32 descender = 0;
+    i32 ascender = 0;       //pixels above the baseline (positive)
+    i32 descender = 0;      //pixels below the baseline (negative)
+    i32 line_height = 0;    //recommended distance between baselines
     bool is_mono_space;
 };
 
+struct FontParams {
+    u32 height_in_pixels = 16;
+    u32 first_char = FONT_CHAR_START;           //inclusive. Fewer characters = smaller atlas
+    u32 last_char = FONT_CHAR_FINAL_INDEX - 1;  //inclusive. Characters outside the range draw as '?'
+    bool bold = false;                          //synthetic emboldening
+};
+
+//The atlas is sized to fit every glyph (up to 4096x4096)
 FontID CreateFont(const char* name, ArrayView<u8> font_data, u32 height_in_pixels);
+FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& params);
+void DeleteFont(FontID& id);
+//Text is UTF-8. 'location' is the bottom left of the text (console layout).
 void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& scissor, const char* text, ...);
 void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text);
-void DrawRect(SimpleRect rect, Color color, const SimpleRect& scissor);
+//Draws text with the top of the line (ascender) at top_left.y. scale stretches the glyph quads
+//(use 1.0f for pixel exact text). Returns the advance width in pixels.
+float DrawStringTopLeft(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float scale = 1.0f);
         [[nodiscard]] const FontInfo& GetFontInfo(FontID id);
         [[nodiscard]] i32 CalcFontWidth(FontID id, u64 count, const char* s);
 inline  [[nodiscard]] i32 CalcFontWidth(FontID id, const char* s)         { return CalcFontWidth(id, strlen(s), s); }
 inline  [[nodiscard]] i32 CalcFontWidth(FontID id, const std::string& s)  { return CalcFontWidth(id, s.size(), s.c_str()); }
 [[nodiscard]] const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc);
+//Byte index of the character boundary closest to x pixels (caret placement / hit testing)
+[[nodiscard]] u64 FontGetIndexAtX(FontID id, ArrayView<const char> text, float x);
+//Decodes one UTF-8 codepoint at text[*i] and advances *i. Invalid sequences return '?'.
+u32 DecodeUtf8(const char* text, u64 len, u64* i);
+
+
+
+
+
+//========================
+//          2D
+//========================
+// Coordinates are render target pixels, origin top left, y down. Rects are built with
+// MakeRect2D() (left/right, top is the smaller y). Every function below appends triangles
+// to the shared 2D vertex stream and submits them with CreateDrawCall(). Consecutive draw
+// calls with the same state are merged, so text and shapes batch into few GPU draws.
+// Edges of non axis aligned shapes get a 1px feather for anti-aliasing.
+//
+// scissor: draw call scissor rect (bottom left origin, see RenderDrawCalls). Use Scissor2D()
+// to make one from a top left based box. An all zero rect means no scissor.
+
+inline SimpleRect MakeRect2D(float x, float y, float w, float h)
+{
+    SimpleRect r;
+    r.left = x;
+    r.right = x + w;
+    r.top = y;
+    r.bot = y + h;
+    return r;
+}
+[[nodiscard]] SimpleRect Scissor2D(float x, float y, float w, float h);
+
+void DrawRect(SimpleRect rect, Color color, const SimpleRect& scissor);
+void DrawRectOutline(SimpleRect rect, float thickness, Color color, const SimpleRect& scissor);
+//radii: x = top left, y = top right, z = bottom right, w = bottom left
+void DrawRectRounded(SimpleRect rect, Vec4 radii, Color color, const SimpleRect& scissor);
+void DrawRectRoundedOutline(SimpleRect rect, float radius, float thickness, Color color, const SimpleRect& scissor);
+void DrawLine(Vec2 a, Vec2 b, float thickness, Color color, const SimpleRect& scissor);
+void DrawPolyline(ArrayView<const Vec2> points, float thickness, Color color, bool closed, const SimpleRect& scissor);
+void DrawConvexPolygon(ArrayView<const Vec2> points, Color color, const SimpleRect& scissor);
+void DrawCircle(Vec2 center, float radius, Color color, const SimpleRect& scissor);
+void DrawCircleOutline(Vec2 center, float radius, float thickness, Color color, const SimpleRect& scissor);
+//Angles in radians, 0 = +x, increasing clockwise on screen (y down)
+void DrawArc(Vec2 center, float radius, float angle0, float angle1, float thickness, Color color, const SimpleRect& scissor);
+//Raw triangle list (count is rounded down to a multiple of 3). Invalid texture = plain white.
+void DrawTriangles2D(ArrayView<const Vertex_PTC> vertices, TextureID texture, const SimpleRect& scissor);
 
 
 
@@ -839,6 +899,7 @@ struct Renderer
 
     StencilState stencil_2d = {};
     TextureID hdr_target;
+    Color clear_color = background_color; //hdr_target is cleared to this every frame
     TextureID plain_texture; //1px x 1px White
 
 	VertexID vertex_2d_layout = {};
