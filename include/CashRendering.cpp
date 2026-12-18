@@ -1441,6 +1441,8 @@ struct CashFont
     Vec2 white_uv = {};
 
     FontInfo info;
+    bool ready = false;     //false while an async load is running (nothing is drawn / measured)
+    bool failed = false;    //async load failed
 
     bool HasGlyph(u32 codepoint) const
     {
@@ -2055,6 +2057,8 @@ static i32 GlyphAdvance(const CashFont* f, u32 codepoint)
 //Emits glyph quads with the baseline at 'baseline', returns the advance in pixels
 static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec2 baseline, float scale, Color color, const SimpleRect& scissor)
 {
+    if (!f->ready)
+        return 0.0f; //async load still running
     const float line_top = baseline.y - (float)f->info.ascender * scale;
     const float line_bot = baseline.y - (float)f->info.descender * scale;
     float pen = baseline.x;
@@ -2146,42 +2150,99 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, u32 height_in_pixel
     return CreateFont(name, font_data, params);
 }
 
-FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& params)
+//Result of rasterizing a font: the thread safe part of CreateFont (no GPU / font table access)
+struct FontBuild {
+    char name[64];
+    bool ok;
+    FontInfo info;
+    u32 first_char;
+    u32 last_char;
+    Vec2 white_uv;
+    Glyph glyphs[FONT_CHAR_COUNT];
+    ColorI* atlas;          //malloc, freed by FontBuildApply / FontBuildFree
+    i32 atlas_size;
+    //Workers must not log (the console is not thread safe): messages are logged by FontBuildLog on the main thread
+    LogLevel log_level;
+    char log[256];
+};
+
+static void FontBuildSetLog(FontBuild* b, LogLevel level, const char* fmt, ...)
+{
+    if (b->log[0] && b->log_level == LogLevel_Error)
+        return; //keep the first error
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(b->log, sizeof(b->log), fmt, args);
+    va_end(args);
+    b->log_level = level;
+}
+
+static void FontBuildLog(FontBuild* b)
+{
+    if (b->log[0])
+        Log("CashRendering", b->log_level, "%s", b->log);
+    b->log[0] = 0;
+}
+
+static void FontBuildFree(FontBuild* b)
+{
+    free(b->atlas);
+    b->atlas = nullptr;
+}
+
+//Rasterizes and packs all glyphs. Uses the calling thread's g_arena for scratch memory.
+static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams& params)
 {
     ZoneScoped;
+    b->ok = false;
+    const char* name = b->name;
     const u32 first_char = Max(params.first_char, (u32)FONT_CHAR_START);
     const u32 last_char  = Min(params.last_char, (u32)(FONT_CHAR_START + FONT_CHAR_COUNT - 1));
-    VALIDATE_VM(first_char <= last_char && params.height_in_pixels, {}, LogLevel_Error, "Invalid font params for %s", name);
+    if (first_char > last_char || !params.height_in_pixels)
+    {
+        FontBuildSetLog(b, LogLevel_Error, "Invalid font params for %s", name);
+        return;
+    }
     const u32 glyph_count = last_char - first_char + 1;
 
     FT_Library ft;
     {
         ZoneScopedN("Init FreeType");
-        VALIDATE_VM(!FT_Init_FreeType(&ft), {}, LogLevel_Error, "%s", "Failed to create FreeType Library");
+        if (FT_Init_FreeType(&ft))
+        {
+            FontBuildSetLog(b, LogLevel_Error, "Failed to create FreeType Library (%s)", name);
+            return;
+        }
     }
     Defer{ FT_Done_FreeType(ft); };
     FT_Face face;
     {
         ZoneScopedN("FreeType New Memory Face");
-        VALIDATE_VM(!FT_New_Memory_Face(ft, font_data.data, (FT_Long)font_data.Bytes(), 0, &face), {}, LogLevel_Error, "%s", "Failed to create FreeType Memory Face");
+        if (FT_New_Memory_Face(ft, font_data.data, (FT_Long)font_data.Bytes(), 0, &face))
+        {
+            FontBuildSetLog(b, LogLevel_Error, "Failed to create FreeType Memory Face (%s)", name);
+            return;
+        }
     }
     Defer{ FT_Done_Face(face); };
     {
         ZoneScopedN("FreeType Set Pixel Faces");
-        VALIDATE_VM(!FT_Set_Pixel_Sizes(face, 0, params.height_in_pixels), {}, LogLevel_Error, "%s", "Failed to set Pixel Sizes");
+        if (FT_Set_Pixel_Sizes(face, 0, params.height_in_pixels))
+        {
+            FontBuildSetLog(b, LogLevel_Error, "Failed to set Pixel Sizes (%s)", name);
+            return;
+        }
     }
 
-    CashFont* f = s_fonts.CreateNew();
-    VALIDATE_VM(f, {}, LogLevel_Error, "%s", "Failed to create new font");
-    f->first_char = first_char;
-    f->last_char = last_char;
-    f->info.ascender = (i32)(face->size->metrics.ascender >> 6);
-    f->info.descender = (i32)(face->size->metrics.descender >> 6);
-    f->info.line_height = (i32)(face->size->metrics.height >> 6);
-    f->info.size.x = (i32)(face->size->metrics.max_advance >> 6);
-    f->info.size.y = (i32)params.height_in_pixels;
-    f->info.is_mono_space = FT_IS_FIXED_WIDTH(face);
-
+    b->first_char = first_char;
+    b->last_char = last_char;
+    b->info.ascender = (i32)(face->size->metrics.ascender >> 6);
+    b->info.descender = (i32)(face->size->metrics.descender >> 6);
+    b->info.line_height = (i32)(face->size->metrics.height >> 6);
+    b->info.size.x = (i32)(face->size->metrics.max_advance >> 6);
+    b->info.size.y = (i32)params.height_in_pixels;
+    b->info.is_mono_space = FT_IS_FIXED_WIDTH(face);
+    memset(b->glyphs, 0, sizeof(b->glyphs));
     //Rasterize every glyph once into the frame arena. The coverage is the average of
     //the LCD subpixels (same look as before, single channel).
     const u64 arena_pos = ArenaPos(&g_arena);
@@ -2210,7 +2271,7 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
             bm.width = (i32)(lcd ? bmp.width / 3 : bmp.width);
             bm.height = (i32)bmp.rows;
 
-            Glyph& g = f->char_data[codepoint - FONT_CHAR_START];
+            Glyph& g = b->glyphs[codepoint - FONT_CHAR_START];
             g.size = { bm.width, bm.height };
             g.offset = { face->glyph->bitmap_left, face->glyph->bitmap_top };
             // Advance is stored in 1/64th of a pixel, so bitshift right by 6 to get true pixels
@@ -2264,7 +2325,7 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
         if (all_packed || atlas_size >= FONT_MAX_ATLAS_SIZE)
         {
             if (!all_packed)
-                Log("CashRendering", LogLevel_Warning, "Font %s (%upx) does not fit in a %i atlas, some glyphs are missing", name, params.height_in_pixels, atlas_size);
+                FontBuildSetLog(b, LogLevel_Warning, "Font %s (%upx) does not fit in a %i atlas, some glyphs are missing", name, params.height_in_pixels, atlas_size);
             break;
         }
         atlas_size *= 2;
@@ -2274,11 +2335,9 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
     ColorI* atlas = (ColorI*)calloc(1, atlas_bytes);
     if (!atlas)
     {
-        Log("CashRendering", LogLevel_Error, "Failed to allocate font atlas for %s", name);
-        s_fonts.Erase(f->data_id);
-        return {};
+        FontBuildSetLog(b, LogLevel_Error, "Failed to allocate font atlas for %s", name);
+        return;
     }
-    Defer{ free(atlas); };
     const float inv = 1.0f / (float)atlas_size;
     for (u32 i = 0; i < rect_count; i++)
     {
@@ -2293,7 +2352,7 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
                     ColorI& dest = atlas[(r.y + y) * atlas_size + (r.x + x)];
                     dest.r = dest.g = dest.b = dest.a = 255;
                 }
-            f->white_uv = { (float)(r.x + FONT_WHITE_BLOCK / 2) * inv, (float)(r.y + FONT_WHITE_BLOCK / 2) * inv };
+            b->white_uv = { (float)(r.x + FONT_WHITE_BLOCK / 2) * inv, (float)(r.y + FONT_WHITE_BLOCK / 2) * inv };
             continue;
         }
         const GlyphBitmap& bm = bitmaps[i];
@@ -2306,7 +2365,7 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
                 dest.a = bm.coverage[y * bm.width + x];
             }
         }
-        Glyph& g = f->char_data[bm.codepoint - FONT_CHAR_START];
+        Glyph& g = b->glyphs[bm.codepoint - FONT_CHAR_START];
         g.uvs.left  = (float)r.x * inv;
         g.uvs.top   = (float)r.y * inv;
         g.uvs.right = (float)(r.x + bm.width) * inv;
@@ -2316,11 +2375,24 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
     for (u32 i = 0; i < glyph_count; i++)
     {
         if (!rects[i].was_packed)
-            f->char_data[bitmaps[i].codepoint - FONT_CHAR_START].size = {};
+            b->glyphs[bitmaps[i].codepoint - FONT_CHAR_START].size = {};
     }
 
+    b->atlas = atlas;
+    b->atlas_size = atlas_size;
+    b->ok = true;
+}
+
+//Main thread: copies a finished build into the font and uploads the atlas
+static void FontBuildApply(CashFont* f, FontBuild* b)
+{
+    f->first_char = b->first_char;
+    f->last_char = b->last_char;
+    f->info = b->info;
+    f->white_uv = b->white_uv;
+    memcpy(f->char_data, b->glyphs, sizeof(f->char_data));
     TextureParams tp = {
-        .size = { atlas_size, atlas_size, 0 },
+        .size = { b->atlas_size, b->atlas_size, 0 },
         .msaa_samples = 1,
         .mip_count = 1,
 
@@ -2329,8 +2401,128 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
         .type = TextureType_Texture,
         .update = TextureUpdateType_Immutable,
     };
-    f->texture = CreateTextureAndUpload(name, tp, CreateArrayView((u8*)atlas, atlas_bytes));
+    const u64 atlas_bytes = (u64)b->atlas_size * (u64)b->atlas_size * sizeof(ColorI);
+    f->texture = CreateTextureAndUpload(b->name, tp, CreateArrayView((u8*)b->atlas, atlas_bytes));
+    f->ready = f->texture.IsValid();
+    f->failed = !f->ready;
+    FontBuildFree(b);
+}
+
+FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& params)
+{
+    ZoneScoped;
+    FontBuild* b = new FontBuild();
+    snprintf(b->name, sizeof(b->name), "%s", name ? name : "Font");
+    FontBuildRun(b, font_data, params);
+    FontBuildLog(b);
+    FontID id = {};
+    if (b->ok)
+    {
+        CashFont* f = s_fonts.CreateNew();
+        if (f)
+        {
+            FontBuildApply(f, b);
+            id = f->data_id;
+        }
+    }
+    FontBuildFree(b);
+    delete b;
+    return id;
+}
+
+//========================
+//     Async font loads
+//========================
+#define MAX_FONT_LOADS 256
+
+struct FontLoad {
+    FontID id;
+    FontParams params;
+    ArrayView<u8> data;
+    Atomic<AsyncStatus> status = {};
+    bool cancelled = false;
+    FontBuild build;
+};
+
+struct FontLoadJob : Job {
+    FontLoad* load = nullptr;
+    void RunJob() override
+    {
+        FontBuildRun(&load->build, load->data, load->params);
+    }
+};
+
+static FontLoad* s_font_loads[MAX_FONT_LOADS];
+static i32 s_font_load_count = 0;
+static u32 s_font_generation = 0;
+
+FontID CreateFontAsync(const char* name, ArrayView<u8> font_data, const FontParams& params)
+{
+    ZoneScoped;
+    VALIDATE_VM(OnMainThread(), {}, LogLevel_Error, "%s", "CreateFontAsync() must be called from the main thread");
+    if (s_font_load_count >= MAX_FONT_LOADS)
+        return CreateFont(name, font_data, params);
+
+    CashFont* f = s_fonts.CreateNew();
+    VALIDATE_VM(f, {}, LogLevel_Error, "%s", "Failed to create new font");
+    f->ready = false;
+    f->failed = false;
+
+    FontLoad* load = new FontLoad();
+    load->id = f->data_id;
+    load->params = params;
+    load->data = font_data;
+    snprintf(load->build.name, sizeof(load->build.name), "%s", name ? name : "Font");
+    s_font_loads[s_font_load_count++] = load;
+
+    FontLoadJob* job = new FontLoadJob();
+    job->load = load;
+    job->status = &load->status;
+    Threading::GetInstance().SubmitJob(job);
     return f->data_id;
+}
+
+//Main thread, once per frame: uploads finished loads
+static void FontLoadsUpdate()
+{
+    ZoneScoped;
+    for (i32 i = 0; i < s_font_load_count;)
+    {
+        FontLoad* load = s_font_loads[i];
+        if (load->status.load() != AsyncStatus_FetchedSuccess)
+        {
+            i++;
+            continue;
+        }
+        FontBuildLog(&load->build);
+        CashFont* f = load->cancelled ? nullptr : s_fonts.TryGet(load->id);
+        if (f)
+        {
+            if (load->build.ok)
+                FontBuildApply(f, &load->build);
+            else
+                f->failed = true;
+            s_font_generation++;
+        }
+        FontBuildFree(&load->build);
+        delete load;
+        s_font_loads[i] = s_font_loads[--s_font_load_count];
+    }
+}
+
+AsyncStatus GetAsyncStatus(FontID id)
+{
+    const CashFont* f = s_fonts.TryGet(id);
+    if (!f)
+        return AsyncStatus_Empty;
+    if (f->ready)
+        return AsyncStatus_FetchedSuccess;
+    return f->failed ? AsyncStatus_FetchedFailed : AsyncStatus_Fetching;
+}
+
+u32 GetFontGeneration()
+{
+    return s_font_generation;
 }
 
 void DeleteFont(FontID& id)
@@ -2338,9 +2530,18 @@ void DeleteFont(FontID& id)
     CashFont* f = s_fonts.TryGet(id);
     if (!f)
         return;
-    if (s_2d.last_texture == f->texture)
-        s_2d.last_texture = {};
-    DeleteTexture(f->texture);
+    //A running load keeps its memory until the job finished (freed in FontLoadsUpdate)
+    for (i32 i = 0; i < s_font_load_count; i++)
+    {
+        if (s_font_loads[i]->id == id)
+            s_font_loads[i]->cancelled = true;
+    }
+    if (f->texture.IsValid())
+    {
+        if (s_2d.last_texture == f->texture)
+            s_2d.last_texture = {};
+        DeleteTexture(f->texture);
+    }
     s_fonts.Erase(id);
     id = {};
 }
@@ -2348,6 +2549,7 @@ void DeleteFont(FontID& id)
 void FontRenderUpdate()
 {
     ZoneScoped;
+    FontLoadsUpdate();
     //Upload data to gpu
     const u32 count = Get2DVertexCount();
     if (count)
@@ -2374,6 +2576,8 @@ i32 CalcFontWidth(FontID id, u64 count, const char* s)
 {
     const CashFont* f = s_fonts.TryGet(id);
     VALIDATE_VM(f, 0, LogLevel_Error, "Failed to get font: %i", id.e);
+    if (!f->ready)
+        return 0;
 
     i32 width = 0;
     for (u64 i = 0; i < count && s[i];)
@@ -2385,6 +2589,8 @@ const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
 {
     const CashFont* f = s_fonts.TryGet(id);
     VALIDATE_VM(f, nullptr, LogLevel_Error, "Failed to get font: %i", id.e);
+    if (!f->ready)
+        return nullptr;
 
     const u64 len = strlen(s);
     float width = 0;
@@ -2401,7 +2607,7 @@ const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
 u64 FontGetIndexAtX(FontID id, ArrayView<const char> text, float x)
 {
     const CashFont* f = s_fonts.TryGet(id);
-    if (!f || x <= 0.0f)
+    if (!f || !f->ready || x <= 0.0f)
         return 0;
     float pen = 0.0f;
     for (u64 i = 0; i < text.count;)
@@ -2755,6 +2961,9 @@ bool RenderInitSokol()
     //TODO(CSH): override allocator with custom frame temp memory?
     desc.allocator;     // optional memory allocation hooks.  Default is malloc and free
     desc.logger = { SgLogFunc, nullptr };
+    //Every font size is its own texture (image + view), the defaults (128 images, 256 views) run out quickly
+    desc.image_pool_size = 1024;
+    desc.view_pool_size = 2048;
     sg_setup(&desc);
     return result;
 }

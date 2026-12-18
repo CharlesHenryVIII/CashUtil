@@ -3,6 +3,7 @@
 #include "CashArrayView.h"
 #include "CashString.h"
 #include "CashArray.h"
+#include "CashThreading.h"
 
 #include "SDL3/SDL.h"
 
@@ -816,6 +817,13 @@ struct FontParams {
 //The atlas is sized to fit every glyph (up to 4096x4096)
 FontID CreateFont(const char* name, ArrayView<u8> font_data, u32 height_in_pixels);
 FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& params);
+//Rasterizes the font on a worker thread (Threading job) and returns immediately. Until the
+//atlas is uploaded (main thread, during rendering) the font draws and measures nothing:
+//check GetFontState(). font_data must stay valid until the font is ready or deleted.
+FontID CreateFontAsync(const char* name, ArrayView<u8> font_data, const FontParams& params);
+[[nodiscard]] AsyncStatus GetAsyncStatus(FontID id);
+//Incremented every time an async font becomes ready, so cached text measurements can be refreshed
+[[nodiscard]] u32 GetFontGeneration();
 void DeleteFont(FontID& id);
 //Text is UTF-8. 'location' is the bottom left of the text (console layout).
 void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& scissor, const char* text, ...);
