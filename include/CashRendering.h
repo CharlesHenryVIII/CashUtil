@@ -805,6 +805,10 @@ struct FontInfo {
     i32 descender = 0;      //pixels below the baseline (negative)
     i32 line_height = 0;    //recommended distance between baselines
     bool is_mono_space;
+    //Unhinted, size independent metrics in ems (multiply by the size in pixels). Used by the *Linear functions
+    float em_ascender = 0;
+    float em_descender = 0;     //negative
+    float em_line_height = 0;
 };
 
 struct FontParams {
@@ -819,7 +823,7 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, u32 height_in_pixel
 FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& params);
 //Rasterizes the font on a worker thread (Threading job) and returns immediately. Until the
 //atlas is uploaded (main thread, during rendering) the font draws and measures nothing:
-//check GetFontState(). font_data must stay valid until the font is ready or deleted.
+//check GetAsyncStatus(). font_data must stay valid until the font is ready or deleted.
 FontID CreateFontAsync(const char* name, ArrayView<u8> font_data, const FontParams& params);
 [[nodiscard]] AsyncStatus GetAsyncStatus(FontID id);
 //Incremented every time an async font becomes ready, so cached text measurements can be refreshed
@@ -831,6 +835,12 @@ void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& sciss
 //Draws text with the top of the line (ascender) at top_left.y. scale stretches the glyph quads
 //(use 1.0f for pixel exact text). Returns the advance width in pixels.
 float DrawStringTopLeft(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float scale = 1.0f);
+//Linear text: positions come from the unhinted design advances, so a string at size_px is exactly size_px times
+//as wide as at 1px no matter which atlas size draws it. Use it for zoomable content where layout (wrapping,
+//truncation) has to stay the same at every zoom. Glyph bitmaps are taken from 'font' and scaled to size_px.
+float DrawStringTopLeftLinear(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float size_px);
+[[nodiscard]] float CalcFontWidthLinear(FontID id, ArrayView<const char> text, float size_px);
+[[nodiscard]] u64 FontGetIndexAtXLinear(FontID id, ArrayView<const char> text, float size_px, float x);
         [[nodiscard]] const FontInfo& GetFontInfo(FontID id);
         [[nodiscard]] i32 CalcFontWidth(FontID id, u64 count, const char* s);
 inline  [[nodiscard]] i32 CalcFontWidth(FontID id, const char* s)         { return CalcFontWidth(id, strlen(s), s); }

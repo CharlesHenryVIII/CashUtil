@@ -1399,6 +1399,7 @@ bool UpdateUniform(UniformID id, ArrayView<u8> data_array, const u32 slot)
 #include "ft2build.h"
 #include FT_FREETYPE_H
 #include FT_SYNTHESIS_H
+#include FT_ADVANCES_H
 
 // Include in header mode to get struct definitions
 #define STB_RECT_PACK_IMPLEMENTATION
@@ -1427,7 +1428,8 @@ struct Glyph
     SimpleRect uvs;
     Vec2I size;
     Vec2I offset;
-    i32 advance_x;
+    i32 advance_x;      //hinted, whole pixels at the atlas size
+    float advance_em;   //unhinted, in ems (the same for every size of a face). Used by the *Linear text functions
 };
 
 struct CashFont
@@ -2054,15 +2056,33 @@ static i32 GlyphAdvance(const CashFont* f, u32 codepoint)
     return f->GetGlyph(codepoint).advance_x;
 }
 
-//Emits glyph quads with the baseline at 'baseline', returns the advance in pixels
-static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec2 baseline, float scale, Color color, const SimpleRect& scissor)
+//Unhinted advance in ems
+static float GlyphAdvanceEm(const CashFont* f, u32 codepoint)
+{
+    if (codepoint == '\t')
+        return f->GetGlyph(' ').advance_em * FONT_TAB_SPACES;
+    //Every codepoint of the table has its advance (see FontBuildRun), even outside the rasterized range
+    if (codepoint >= FONT_CHAR_START && codepoint < FONT_CHAR_START + FONT_CHAR_COUNT)
+        return f->char_data[codepoint - FONT_CHAR_START].advance_em;
+    return f->GetGlyph(codepoint).advance_em;
+}
+
+//Emits glyph quads with the baseline at 'baseline', returns the advance in pixels.
+//linear_size > 0: the pen moves by the unhinted advances at that size (text width is exactly proportional to
+//linear_size whatever atlas size draws it), otherwise by the hinted atlas advances * scale.
+static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec2 baseline, float scale, Color color, const SimpleRect& scissor, float linear_size = 0.0f)
 {
     if (!f->ready)
         return 0.0f; //async load still running
+    const bool linear = linear_size > 0.0f;
     const float line_top = baseline.y - (float)f->info.ascender * scale;
     const float line_bot = baseline.y - (float)f->info.descender * scale;
     float pen = baseline.x;
-    const bool snap = IsNearZero(scale - 1.0f);
+    const bool snap = !linear && IsNearZero(scale - 1.0f);
+    //Linear text at the atlas size: the pen stays fractional (layout) but each glyph quad lands on whole pixels (crisp)
+    const bool snap_glyphs = linear && IsNearZero(scale - 1.0f);
+    if (snap_glyphs)
+        baseline.y = floorf(baseline.y + 0.5f);
     if (snap)
     {
         pen = floorf(pen + 0.5f);
@@ -2073,7 +2093,10 @@ static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec
     {
         //still report the advance for layout
         for (u64 i = 0; i < text.count;)
-            pen += (float)GlyphAdvance(f, DecodeUtf8(text.data, text.count, &i)) * scale;
+        {
+            const u32 cp = DecodeUtf8(text.data, text.count, &i);
+            pen += linear ? GlyphAdvanceEm(f, cp) * linear_size : (float)GlyphAdvance(f, cp) * scale;
+        }
         return pen - start;
     }
 
@@ -2082,10 +2105,10 @@ static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec
     {
         const u32 cp = DecodeUtf8(text.data, text.count, &i);
         const Glyph& g = f->GetGlyph(cp);
-        const float advance = (float)GlyphAdvance(f, cp) * scale;
+        const float advance = linear ? GlyphAdvanceEm(f, cp) * linear_size : (float)GlyphAdvance(f, cp) * scale;
         if (g.size.x > 0 && g.size.y > 0 && cp != '\t')
         {
-            const float x0 = pen + (float)g.offset.x * scale;
+            const float x0 = snap_glyphs ? floorf(pen + 0.5f) + (float)g.offset.x : pen + (float)g.offset.x * scale;
             const float y0 = baseline.y - (float)g.offset.y * scale;
             const float x1 = x0 + (float)g.size.x * scale;
             const float y1 = y0 + (float)g.size.y * scale;
@@ -2134,6 +2157,16 @@ float DrawStringTopLeft(Vec2 top_left, Color color, FontID font, const SimpleRec
         return 0.0f;
     const Vec2 baseline = { top_left.x, top_left.y + (float)f->info.ascender * scale };
     return DrawTextInternal(f, text, baseline, scale, color, scissor);
+}
+
+float DrawStringTopLeftLinear(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float size_px)
+{
+    const CashFont* f = s_fonts.TryGet(font);
+    if (!f || !text.count || size_px <= 0.0f || f->info.size.y <= 0)
+        return 0.0f;
+    const float scale = size_px / (float)f->info.size.y; //glyph bitmaps are from the atlas size
+    const Vec2 baseline = { top_left.x, top_left.y + f->info.em_ascender * size_px };
+    return DrawTextInternal(f, text, baseline, scale, color, scissor, size_px);
 }
 
 struct GlyphBitmap {
@@ -2191,6 +2224,11 @@ static void FontBuildFree(FontBuild* b)
 }
 
 //Rasterizes and packs all glyphs. Uses the calling thread's g_arena for scratch memory.
+static bool HasGlyphInRange(u32 codepoint, u32 first_char, u32 last_char)
+{
+    return codepoint >= first_char && codepoint <= last_char;
+}
+
 static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams& params)
 {
     ZoneScoped;
@@ -2242,6 +2280,22 @@ static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams
     b->info.size.x = (i32)(face->size->metrics.max_advance >> 6);
     b->info.size.y = (i32)params.height_in_pixels;
     b->info.is_mono_space = FT_IS_FIXED_WIDTH(face);
+    //Size independent metrics straight from the design units (no hinting, no rounding)
+    const bool scalable = FT_IS_SCALABLE(face) && face->units_per_EM > 0;
+    const float units_per_em = scalable ? (float)face->units_per_EM : 0.0f;
+    if (scalable)
+    {
+        b->info.em_ascender = (float)face->ascender / units_per_em;
+        b->info.em_descender = (float)face->descender / units_per_em;
+        b->info.em_line_height = (float)face->height / units_per_em;
+    }
+    else
+    {
+        const float h = (float)params.height_in_pixels;
+        b->info.em_ascender = (float)b->info.ascender / h;
+        b->info.em_descender = (float)b->info.descender / h;
+        b->info.em_line_height = (float)b->info.line_height / h;
+    }
     memset(b->glyphs, 0, sizeof(b->glyphs));
     //Rasterize every glyph once into the frame arena. The coverage is the average of
     //the LCD subpixels (same look as before, single channel).
@@ -2276,6 +2330,16 @@ static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams
             g.offset = { face->glyph->bitmap_left, face->glyph->bitmap_top };
             // Advance is stored in 1/64th of a pixel, so bitshift right by 6 to get true pixels
             g.advance_x = (i32)(face->glyph->advance.x >> 6);
+            FT_Fixed design_advance = 0;
+            if (scalable && !FT_Get_Advance(face, face->glyph->glyph_index, FT_LOAD_NO_SCALE, &design_advance))
+            {
+                g.advance_em = (float)design_advance / units_per_em;
+                //FT_GlyphSlot_Embolden widens outline glyphs by 1/24 em
+                if (params.bold && design_advance)
+                    g.advance_em += 1.0f / 24.0f;
+            }
+            else
+                g.advance_em = (float)g.advance_x / (float)params.height_in_pixels;
 
             if (bm.width <= 0 || bm.height <= 0 || !bmp.buffer)
                 continue;
@@ -2295,6 +2359,20 @@ static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams
                 }
             }
             total_area += (u64)(bm.width + 1) * (u64)(bm.height + 1);
+        }
+        //Linear advances for every codepoint in the table, also outside the rasterized range (those draw as '?'),
+        //so linear measurements are the same for every size of a face even when the ranges differ
+        const float fallback_em = b->glyphs[(HasGlyphInRange('?', first_char, last_char) ? '?' : first_char) - FONT_CHAR_START].advance_em;
+        for (u32 codepoint = FONT_CHAR_START; codepoint < FONT_CHAR_START + FONT_CHAR_COUNT; codepoint++)
+        {
+            if (HasGlyphInRange(codepoint, first_char, last_char))
+                continue;
+            Glyph& g = b->glyphs[codepoint - FONT_CHAR_START];
+            g.advance_em = fallback_em;
+            FT_Fixed design_advance = 0;
+            const FT_UInt glyph_index = FT_Get_Char_Index(face, codepoint);
+            if (scalable && glyph_index && !FT_Get_Advance(face, glyph_index, FT_LOAD_NO_SCALE, &design_advance))
+                g.advance_em = (float)design_advance / units_per_em + ((params.bold && design_advance) ? 1.0f / 24.0f : 0.0f);
         }
     }
 
@@ -2602,6 +2680,36 @@ const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
             return s + at;
     }
     return nullptr;
+}
+
+float CalcFontWidthLinear(FontID id, ArrayView<const char> text, float size_px)
+{
+    const CashFont* f = s_fonts.TryGet(id);
+    if (!f || !f->ready)
+        return 0.0f;
+    float em = 0.0f;
+    for (u64 i = 0; i < text.count;)
+        em += GlyphAdvanceEm(f, DecodeUtf8(text.data, text.count, &i));
+    return em * size_px;
+}
+
+u64 FontGetIndexAtXLinear(FontID id, ArrayView<const char> text, float size_px, float x)
+{
+    const CashFont* f = s_fonts.TryGet(id);
+    if (!f || !f->ready || x <= 0.0f || size_px <= 0.0f)
+        return 0;
+    //Compared in ems so the result does not depend on size_px when x scales with it
+    const float x_em = x / size_px;
+    float pen = 0.0f;
+    for (u64 i = 0; i < text.count;)
+    {
+        const u64 at = i;
+        const float advance = GlyphAdvanceEm(f, DecodeUtf8(text.data, text.count, &i));
+        if (x_em < pen + advance * 0.5f)
+            return at;
+        pen += advance;
+    }
+    return text.count;
 }
 
 u64 FontGetIndexAtX(FontID id, ArrayView<const char> text, float x)
