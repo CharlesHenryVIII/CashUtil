@@ -49,20 +49,25 @@ using u64 = uint64_t;
 #define ToGigabytesInt(value) ((u64)(ToMegabytesInt(value) / 1000.0))
 #define ToTerabytesInt(value) ((u64)(ToGigabytesInt(value) / 1000.0))
 
-#define ToKilobytesFloat(value) (           (value) / 1000.0)
+#define ToKilobytesFloat(value) (                (value) / 1000.0)
 #define ToMegabytesFloat(value) (ToKilobytesFloat(value) / 1000.0)
 #define ToGigabytesFloat(value) (ToMegabytesFloat(value) / 1000.0)
 #define ToTerabytesFloat(value) (ToGigabytesFloat(value) / 1000.0)
 
 #define Kibibytes(value) (         (value) * 1024L)
-#define Mebibytes(value) (Kilobytes(value) * 1024L)
-#define Gibibytes(value) (Megabytes(value) * 1024L)
-#define Tebibytes(value) (Gigabytes(value) * 1024L)
+#define Mebibytes(value) (Kibibytes(value) * 1024L)
+#define Gibibytes(value) (Mebibytes(value) * 1024L)
+#define Tebibytes(value) (Gibibytes(value) * 1024L)
 
-#define ToKibibytes(value) ((u64)(           (value) / 1024.0))
-#define ToMebibytes(value) ((u64)(ToKilobytes(value) / 1024.0))
-#define ToGibibytes(value) ((u64)(ToMegabytes(value) / 1024.0))
-#define ToTebibytes(value) ((u64)(ToGigabytes(value) / 1024.0))
+#define ToKibibytesInt(value) ((u64)(              (value) / 1024.0))
+#define ToMebibytesInt(value) ((u64)(ToKibibytesInt(value) / 1024.0))
+#define ToGibibytesInt(value) ((u64)(ToMebibytesInt(value) / 1024.0))
+#define ToTebibytesInt(value) ((u64)(ToGibibytesInt(value) / 1024.0))
+
+#define ToKibibytesFloat(value) (                (value) / 1024.0)
+#define ToMebibytesFloat(value) (ToKibibytesFloat(value) / 1024.0)
+#define ToGibibytesFloat(value) (ToMebibytesFloat(value) / 1024.0)
+#define ToTebibytesFloat(value) (ToGibibytesFloat(value) / 1024.0)
 
 constexpr float pi = 3.14159f;
 constexpr float half_pi = pi / 2.0f;

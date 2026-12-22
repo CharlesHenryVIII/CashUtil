@@ -1654,6 +1654,7 @@ bool OSFreeMemory(void* p, u64 bytes)
     //NOTE(CSH): MEM_RELEASE requires a size of 0 (releases the whole reservation)
     UNUSED(bytes);
     BOOL success = VirtualFree(p, 0, MEM_RELEASE);
+    ASSERT(success != 0);
     DebugPrint("VirtualFree: %s", success ? "succeeded" : "failed");
     return success;
 }
