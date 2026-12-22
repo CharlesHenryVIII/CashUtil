@@ -1387,6 +1387,31 @@ void StringSplitLines(Arena* arena, ArenaList<String>* out, String text, u32 tab
         out->count--;
 }
 
+void StringWrapLine(Arena* arena, ArenaList<String>* out, String line, u64 max_chars)
+{
+    max_chars = Max<u64>(max_chars, 1);
+    for (;;)
+    {
+        u64 end = Utf8GetOffset(line, max_chars);
+        if (end >= line.len)
+        {
+            ArenaListAdd(arena, out, line);
+            return;
+        }
+        //the character after the end may be a space: the word fits exactly
+        u64 space = end;
+        while (space > 0 && line.s[space] != ' ')
+            space--;
+        //indentation is not a place to break
+        if (StringTrim(CreateString(line.s, space)).len)
+            end = space + 1;
+        ArenaListAdd(arena, out, CreateString(line.s, end));
+        line = CreateSubString(line, end);
+        if (!line.len)
+            return;
+    }
+}
+
 u64 NumberLengthInString(String s)
 {
     u64 len = 0;
@@ -1543,6 +1568,28 @@ u64 Utf8GetCharStart(const char* s, u64 index)
     while (index > 0 && Utf8IsContinuation(s[index]))
         index--;
     return index;
+}
+
+u64 Utf8GetLength(String s)
+{
+    u64 count = 0;
+    for (u64 i = 0; i < s.len; i++)
+        count += !Utf8IsContinuation(s.s[i]);
+    return count;
+}
+
+u64 Utf8GetOffset(String s, u64 char_index)
+{
+    u64 i = 0;
+    for (; i < s.len; i++)
+    {
+        if (Utf8IsContinuation(s.s[i]))
+            continue;
+        if (!char_index)
+            break;
+        char_index--;
+    }
+    return i;
 }
 
 i32 Utf8Encode(char(&out)[4], u32 c)

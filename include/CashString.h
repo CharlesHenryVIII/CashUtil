@@ -139,6 +139,9 @@ template <size_t size>
 //Adds a copy of every line (without line ending) to out, tabs are expanded to tab_size spaces.
 //trim_trailing removes trailing blank lines from out.
 void StringSplitLines(Arena* arena, ArenaList<String>* out, String text, u32 tab_size, bool trim_trailing);
+//Word wrap: adds views into line with at most max_chars characters each to out (a space at the end may be one more).
+//Breaks after a space when possible, else inside the word.
+void StringWrapLine(Arena* arena, ArenaList<String>* out, String line, u64 max_chars);
 
 //Numbers
 [[nodiscard]] u64 NumberLengthInString(String s);
@@ -177,6 +180,10 @@ void StringBuilderAddUtf16      (StringBuilder* b, const u8* utf16le, u64 max_by
 [[nodiscard]] constexpr bool Utf8IsContinuation(char c) { return ((u8)c & 0xC0) == 0x80; }
 //Moves index back to the first byte of the character it is in
 [[nodiscard]] u64 Utf8GetCharStart(const char* s, u64 index);
+//Number of characters (code points)
+[[nodiscard]] u64 Utf8GetLength(String s);
+//Byte offset of a character, s.len if there are fewer characters
+[[nodiscard]] u64 Utf8GetOffset(String s, u64 char_index);
 //Returns the amount of bytes written to out
 [[nodiscard]] i32 Utf8Encode(char(&out)[4], u32 codepoint);
 //Bytes to skip at the start of a text file (0 or 3)
