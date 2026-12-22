@@ -184,6 +184,8 @@ void StringBuilderAddUtf16      (StringBuilder* b, const u8* utf16le, u64 max_by
 [[nodiscard]] u64 Utf8GetLength(String s);
 //Byte offset of a character, s.len if there are fewer characters
 [[nodiscard]] u64 Utf8GetOffset(String s, u64 char_index);
+//False if s has bytes that are not UTF-8 (text in an 8 bit code page for example)
+[[nodiscard]] bool Utf8IsValid(String s);
 //Returns the amount of bytes written to out
 [[nodiscard]] i32 Utf8Encode(char(&out)[4], u32 codepoint);
 //Bytes to skip at the start of a text file (0 or 3)

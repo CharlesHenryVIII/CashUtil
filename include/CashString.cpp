@@ -1592,6 +1592,24 @@ u64 Utf8GetOffset(String s, u64 char_index)
     return i;
 }
 
+bool Utf8IsValid(String s)
+{
+    for (u64 i = 0; i < s.len;)
+    {
+        const u8 c = (u8)s.s[i];
+        const u64 count = c < 0x80 ? 1 : c >= 0xC2 && c < 0xE0 ? 2 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xF0 && c < 0xF5 ? 4 : 0;
+        if (!count || count > s.len - i)
+            return false;
+        for (u64 k = 1; k < count; k++)
+        {
+            if (!Utf8IsContinuation(s.s[i + k]))
+                return false;
+        }
+        i += count;
+    }
+    return true;
+}
+
 i32 Utf8Encode(char(&out)[4], u32 c)
 {
     if (c < 0x80)
