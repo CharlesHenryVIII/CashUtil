@@ -226,3 +226,14 @@ void QuickSort(u8* data, const i32 length, const i32 itemSize, i32 (*compare)(co
 {
     QuickSortInternal(data, itemSize, 0, length - 1, compare);
 }
+
+//Sakamoto's method
+i32 GetDayOfWeek(i32 year, i32 month, i32 day)
+{
+    if (month < 1 || month > 12 || day < 1 || day > 31)
+        return -1;
+    static const i32 offsets[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    if (month < 3)
+        year -= 1;
+    return (year + year / 4 - year / 100 + year / 400 + offsets[month - 1] + day) % 7;
+}

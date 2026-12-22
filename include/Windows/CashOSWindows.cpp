@@ -1574,7 +1574,20 @@ int main(int argc, char** argv)
 }
 int WINAPI WinMain(HINSTANCE instance, HINSTANCE prev_instance, LPSTR str, int val)
 {
-    return SysMain(-1, &str);
+    int argc = 0;
+    LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wide)
+        return SysMain(__argc, __argv);
+
+    std::vector<std::string> args(argc);
+    std::vector<char*> argv(argc + 1, nullptr);
+    for (int i = 0; i < argc; i++)
+    {
+        SysConvertWideCharToMultiByte(args[i], wide[i]);
+        argv[i] = args[i].data();
+    }
+    LocalFree(wide);
+    return SysMain(argc, argv.data());
 }
 
 void* OSGetDataFromResource(i32* out_size, const i32 resource_id)

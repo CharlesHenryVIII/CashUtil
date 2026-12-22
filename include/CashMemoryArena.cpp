@@ -125,3 +125,14 @@ void* ArenaPush(Arena* arena, u64 size, u64 alignment)//, bool zero)
 {
     return ArenaPushString(arena, string, string ? strlen(string) : 0);
 }
+
+bool MemoryIsZero(const void* data, u64 size)
+{
+    const u8* p = (const u8*)data;
+    for (u64 i = 0; i < size; i++)
+    {
+        if (p[i])
+            return false;
+    }
+    return true;
+}

@@ -374,10 +374,6 @@ void ToLower(std::string& s)
     );
 #endif
 }
-char GetLower(const char c)
-{
-    return (c >= 'A' && c <= 'Z') ? (i8)(c - 'A' + 'a') : c;
-}
 std::string GetLower(const std::string& s)
 {
     std::string r = s;
@@ -406,28 +402,32 @@ i32 StringToInt(const char* string)
     return atoi(string);
 }
 
-void StringGetReadableByteSize(std::string& out, const u64 v)
+static void FormatReadableByteSize(char* buffer, i32 count, const u64 v)
 {
     if (v > Terabytes(1LLU))
-    {
-        double tb = ToTerabytesFloat(v);
-        out = ToString("%.2fTB", tb);
-    }
+        Sprintf(buffer, count, "%.1fTB", ToTerabytesFloat(v));
     else if (v > Gigabytes(1))
-    {
-        double tb = ToGigabytesFloat(v);
-        out = ToString("%.2fGB", tb);
-    }
+        Sprintf(buffer, count, "%.1fGB", ToGigabytesFloat(v));
     else if (v > Megabytes(1))
-    {
-        double tb = ToMegabytesFloat(v);
-        out = ToString("%.2fMB", tb);
-    }
+        Sprintf(buffer, count, "%.1fMB", ToMegabytesFloat(v));
     else if (v > Kilobytes(1))
-    {
-        double tb = ToKilobytesFloat(v);
-        out = ToString("%.2fKB", tb);
-    }
+        Sprintf(buffer, count, "%.1fKB", ToKilobytesFloat(v));
+    else
+        Sprintf(buffer, count, "%lluB", v);
+}
+
+void StringGetReadableByteSize(std::string& out, const u64 v)
+{
+    char buffer[64];
+    FormatReadableByteSize(buffer, arrsize(buffer), v);
+    out = buffer;
+}
+
+const char* StringGetReadableByteSize(Arena* arena, const u64 v)
+{
+    char buffer[64];
+    FormatReadableByteSize(buffer, arrsize(buffer), v);
+    return ArenaPushString(arena, buffer, strlen(buffer));
 }
 
 
@@ -1170,4 +1170,409 @@ i32 SprintfArgs(char* buffer, i32 count, char const* fmt, va_list args)
 i32 SprintfArgs(ArrayView<char> buffer, char const* fmt, va_list args)
 {
     return stbsp_vsnprintf(buffer.data, (i32)buffer.count, fmt, args);
+}
+
+
+
+
+
+//========================
+//         String
+//========================
+
+i32 CharGetHexValue(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+String CreateSubString(String s, u64 start, u64 len)
+{
+    start = Min(start, s.len);
+    return CreateString(s.s + start, Min(len, s.len - start));
+}
+
+static bool CharsEqual(StringCase case_sensitivity, const char* a, const char* b, u64 len)
+{
+    if (case_sensitivity == StringCase_Sensitive)
+        return len == 0 || memcmp(a, b, len) == 0;
+    for (u64 i = 0; i < len; i++)
+    {
+        if (GetLower(a[i]) != GetLower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+bool StringCompare(StringCase case_sensitivity, String a, String b)
+{
+    return a.len == b.len && CharsEqual(case_sensitivity, a.s, b.s, a.len);
+}
+
+bool StringCompare(StringCase case_sensitivity, String a, const char* b)
+{
+    return StringCompare(case_sensitivity, a, CreateString(b));
+}
+
+bool StringCompareAny(StringCase case_sensitivity, String s, ArrayView<const char* const> options)
+{
+    for (const char* option : options)
+    {
+        if (StringCompare(case_sensitivity, s, option))
+            return true;
+    }
+    return false;
+}
+
+bool StringStartsWith(StringCase case_sensitivity, String s, const char* prefix)
+{
+    const u64 len = strlen(prefix);
+    return s.len >= len && CharsEqual(case_sensitivity, s.s, prefix, len);
+}
+
+bool StringEndsWith(StringCase case_sensitivity, String s, const char* suffix)
+{
+    const u64 len = strlen(suffix);
+    return s.len >= len && CharsEqual(case_sensitivity, s.s + s.len - len, suffix, len);
+}
+
+bool StringContains(StringCase case_sensitivity, String s, String find)
+{
+    for (u64 i = 0; i + find.len <= s.len; i++)
+    {
+        if (CharsEqual(case_sensitivity, s.s + i, find.s, find.len))
+            return true;
+    }
+    return false;
+}
+
+u32 StringHash(StringCase case_sensitivity, String s)
+{
+    u32 h = 2166136261u;
+    for (u64 i = 0; i < s.len; i++)
+    {
+        h ^= (u8)(case_sensitivity == StringCase_Insensitive ? GetLower(s.s[i]) : s.s[i]);
+        h *= 16777619u;
+    }
+    return h;
+}
+
+String StringTrim(String s)
+{
+    u64 b = 0;
+    u64 e = s.len;
+    while (b < e && CharIsSpace(s.s[b]))
+        b++;
+    while (e > b && CharIsSpace(s.s[e - 1]))
+        e--;
+    return CreateString(s.s + b, e - b);
+}
+
+String StringGetFirstLine(String s)
+{
+    u64 len = 0;
+    while (len < s.len && s.s[len] != '\n' && s.s[len] != '\r')
+        len++;
+    return CreateString(s.s, len);
+}
+
+String PathGetFilenameWithExtension(String s)
+{
+    u64 start = s.len;
+    while (start > 0 && !PathIsSlash(s.s[start - 1]))
+        start--;
+    return CreateSubString(s, start);
+}
+
+String StringCopy(Arena* arena, const char* s, u64 len)
+{
+    const char* r = (s && len) ? ArenaPushString(arena, s, len) : nullptr;
+    return r ? CreateString(r, len) : CreateString("");
+}
+
+String StringCopy(Arena* arena, const char* s)
+{
+    return StringCopy(arena, CreateString(s));
+}
+
+String StringCopy(Arena* arena, String s)
+{
+    return StringCopy(arena, s.s, s.len);
+}
+
+String StringTrimCopy(Arena* arena, String s)
+{
+    return StringCopy(arena, StringTrim(s));
+}
+
+String StringFormat(Arena* arena, const char* fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    const char* r = ArenaPushArgs(arena, fmt, args);
+    va_end(args);
+    return CreateString(r);
+}
+
+String StringFromUtf16(Arena* arena, const u8* utf16le, u64 max_bytes)
+{
+    StringBuilder b = StringBuilderCreate(arena);
+    StringBuilderAddUtf16(&b, utf16le, max_bytes);
+    return StringBuilderGet(&b);
+}
+
+String StringToSingleLine(Arena* arena, String s, u64 max_chars)
+{
+    if (!s.s || !s.len)
+        return CreateString("");
+    const u64 len = Min(s.len, max_chars);
+    char* r = (char*)ArenaPush(arena, len + 4, 1);
+    if (!r)
+        return CreateString("");
+    u64 o = 0;
+    for (; o < len; o++)
+        r[o] = (s.s[o] == '\n' || s.s[o] == '\r' || s.s[o] == '\t') ? ' ' : s.s[o];
+    if (s.len > max_chars)
+    {
+        for (i32 i = 0; i < 3; i++)
+            r[o++] = '.';
+    }
+    r[o] = 0;
+    return CreateString(r, o);
+}
+
+void StringSplitLines(Arena* arena, ArenaList<String>* out, String text, u32 tab_size, bool trim_trailing)
+{
+    u64 start = 0;
+    for (u64 i = 0; i <= text.len; i++)
+    {
+        if (i != text.len && text.s[i] != '\n')
+            continue;
+        u64 end = i;
+        if (end > start && text.s[end - 1] == '\r')
+            end--;
+        u64 tabs = 0;
+        for (u64 k = start; k < end; k++)
+            tabs += text.s[k] == '\t';
+
+        String line = CreateString("");
+        if (!tabs)
+        {
+            line = StringCopy(arena, text.s + start, end - start);
+        }
+        else if (char* r = (char*)ArenaPush(arena, (end - start - tabs) + tabs * tab_size + 1, 1))
+        {
+            u64 o = 0;
+            for (u64 k = start; k < end; k++)
+            {
+                if (text.s[k] == '\t')
+                {
+                    for (u32 t = 0; t < tab_size; t++)
+                        r[o++] = ' ';
+                }
+                else
+                {
+                    r[o++] = text.s[k];
+                }
+            }
+            r[o] = 0;
+            line = CreateString(r, o);
+        }
+        ArenaListAdd(arena, out, line);
+        start = i + 1;
+    }
+    while (trim_trailing && out->count > 0 && StringTrim((*out)[out->count - 1]).len == 0)
+        out->count--;
+}
+
+u64 NumberLengthInString(String s)
+{
+    u64 len = 0;
+    while (len < s.len && CharIsDigit(s.s[len]))
+        len++;
+    return len;
+}
+
+i32 StringGetLeadingNumber(String s, u64 max_digits)
+{
+    const u64 len = Min(NumberLengthInString(s), max_digits);
+    i32 v = 0;
+    for (u64 i = 0; i < len; i++)
+        v = v * 10 + (s.s[i] - '0');
+    return len ? v : -1;
+}
+
+i32 StringGetTrailingNumber(String s)
+{
+    u64 start = s.len;
+    while (start > 0 && CharIsDigit(s.s[start - 1]))
+        start--;
+    return StringGetLeadingNumber(CreateSubString(s, start));
+}
+
+i32 StringGetNumbers(String s, ArrayView<i32> out)
+{
+    u64 n = 0;
+    for (u64 i = 0; i < s.len && n < out.count;)
+    {
+        const u64 len = NumberLengthInString(CreateSubString(s, i));
+        if (len)
+            out[n++] = StringGetLeadingNumber(CreateSubString(s, i, len));
+        i += Max<u64>(len, 1);
+    }
+    return (i32)n;
+}
+
+bool StringGetHexU32(String s, u32* out)
+{
+    if (s.len < 8)
+        return false;
+    u32 v = 0;
+    for (u64 i = 0; i < 8; i++)
+    {
+        const i32 d = CharGetHexValue(s.s[i]);
+        if (d < 0)
+            return false;
+        v = (v << 4) | (u32)d;
+    }
+    *out = v;
+    return true;
+}
+
+bool StringLooksLikeIP4(const char* s)
+{
+    i32 dots = 0;
+    i32 digits = 0;
+    for (; *s; s++)
+    {
+        if (*s == '.')
+        {
+            if (!digits)
+                return false;
+            dots++;
+            digits = 0;
+        }
+        else if (!CharIsDigit(*s) || ++digits > 3)
+        {
+            return false;
+        }
+    }
+    return dots == 3 && digits > 0;
+}
+
+StringBuilder StringBuilderCreate(Arena* arena)
+{
+    StringBuilder b = {};
+    b.arena = arena;
+    b.cap = 256;
+    b.data = (char*)ArenaPush(arena, b.cap, 1);
+    return b;
+}
+
+void StringBuilderAdd(StringBuilder* b, String s)
+{
+    if (!b->data || !s.len)
+        return;
+    if (b->len + s.len + 1 > b->cap)
+    {
+        u64 cap = b->cap;
+        while (b->len + s.len + 1 > cap)
+            cap *= 2;
+        char* data = (char*)ArenaPush(b->arena, cap, 1);
+        if (!data)
+            return;
+        memcpy(data, b->data, b->len);
+        b->data = data;
+        b->cap = cap;
+    }
+    memcpy(b->data + b->len, s.s, s.len);
+    b->len += s.len;
+    b->data[b->len] = 0;
+}
+
+void StringBuilderAddChar(StringBuilder* b, char c)
+{
+    StringBuilderAdd(b, CreateString(&c, 1));
+}
+
+void StringBuilderAddCodepoint(StringBuilder* b, u32 codepoint)
+{
+    char utf8[4];
+    const i32 len = Utf8Encode(utf8, codepoint);
+    StringBuilderAdd(b, CreateString(utf8, (u64)len));
+}
+
+void StringBuilderAddUtf16(StringBuilder* b, const u8* utf16le, u64 max_bytes)
+{
+    for (u64 i = 0; i + 1 < max_bytes; i += 2)
+    {
+        u32 c = ReadU16LE(utf16le + i);
+        if (!c)
+            break;
+        //Surrogate pair
+        if (c >= 0xD800 && c < 0xDC00 && i + 3 < max_bytes)
+        {
+            const u32 low = ReadU16LE(utf16le + i + 2);
+            if (low >= 0xDC00 && low < 0xE000)
+            {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                i += 2;
+            }
+        }
+        StringBuilderAddCodepoint(b, c);
+    }
+}
+
+String StringBuilderGet(const StringBuilder* b)
+{
+    return b->data ? CreateString(b->data, b->len) : CreateString("");
+}
+
+
+
+
+
+//========================
+//          UTF-8
+//========================
+
+u64 Utf8GetCharStart(const char* s, u64 index)
+{
+    while (index > 0 && Utf8IsContinuation(s[index]))
+        index--;
+    return index;
+}
+
+i32 Utf8Encode(char(&out)[4], u32 c)
+{
+    if (c < 0x80)
+    {
+        out[0] = (char)c;
+        return 1;
+    }
+    if (c < 0x800)
+    {
+        out[0] = (char)(0xC0 | (c >> 6));
+        out[1] = (char)(0x80 | (c & 0x3F));
+        return 2;
+    }
+    if (c < 0x10000)
+    {
+        out[0] = (char)(0xE0 | (c >> 12));
+        out[1] = (char)(0x80 | ((c >> 6) & 0x3F));
+        out[2] = (char)(0x80 | (c & 0x3F));
+        return 3;
+    }
+    out[0] = (char)(0xF0 | (c >> 18));
+    out[1] = (char)(0x80 | ((c >> 12) & 0x3F));
+    out[2] = (char)(0x80 | ((c >> 6) & 0x3F));
+    out[3] = (char)(0x80 | (c & 0x3F));
+    return 4;
+}
+
+u64 Utf8GetBomLength(const u8* data, u64 size)
+{
+    return (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) ? 3 : 0;
 }

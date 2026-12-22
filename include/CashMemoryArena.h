@@ -40,3 +40,5 @@ struct ArenaParams {
 //[[nodiscard]] char* ArenaPush(Arena* arena, const char* string);
 //Copies the string (not treated as a format string), always null terminated
 [[nodiscard]] char* ArenaPushString(Arena* arena, const char* string, u64 length);
+
+[[nodiscard]] bool MemoryIsZero(const void* data, u64 size);

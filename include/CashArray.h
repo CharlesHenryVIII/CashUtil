@@ -711,10 +711,11 @@ private:
         u64 new_cap = (u64)Ceiling(1.25f * cap);
         if (needed + cap > new_cap)
             new_cap = (u64)Ceiling(1.25f * (needed + cap));
+        const u64 new_bytes = new_cap * sizeof(T);
 
-        T* new_data = (T*)ArenaPush(arena, new_cap);
+        T* new_data = (T*)ArenaPush(arena, new_bytes);
         memmove((void*)new_data, (void*)data, GetBytesUsed());
-        memset(new_data + GetBytesUsed(), 0, new_cap * sizeof(T) - GetBytesUsed());
+        memset(new_data + GetBytesUsed(), 0, new_bytes - GetBytesUsed());
         data = new_data;
         cap = new_cap;
     }
@@ -738,3 +739,78 @@ template <typename T>
     };
     return view;
 }
+
+
+
+//========================
+//       Arena List
+//========================
+//Growable list that does not own its memory: the arena is passed in when adding, so many lists can share one arena
+//and a zeroed struct is a valid empty list. Growing doubles the capacity and abandons the old block inside the arena,
+//which wastes at most the size of the final list. Freed together with the arena.
+template <typename T>
+struct ArenaList {
+    T*  items = nullptr;
+    i32 count = 0;
+    i32 cap   = 0;
+
+    T&       operator[](i32 i)       { return items[i]; }
+    const T& operator[](i32 i) const { return items[i]; }
+};
+
+//Adds a value initialized element. Returns nullptr when the arena is full
+template <typename T>
+T* ArenaListPush(Arena* arena, ArenaList<T>* list)
+{
+    if (list->count >= list->cap)
+    {
+        const i32 new_cap = list->cap ? list->cap * 2 : 8;
+        T* new_items = ArenaPushArray(arena, new_cap, T);
+        if (!new_items)
+            return nullptr;
+        if (list->count)
+            memcpy((void*)new_items, (const void*)list->items, sizeof(T) * (size_t)list->count);
+        list->items = new_items;
+        list->cap = new_cap;
+    }
+    T* r = &list->items[list->count++];
+    *r = T{};
+    return r;
+}
+
+template <typename T>
+void ArenaListAdd(Arena* arena, ArenaList<T>* list, const T& value)
+{
+    T* r = ArenaListPush(arena, list);
+    if (r)
+        *r = value;
+}
+
+template <typename T>
+[[nodiscard]] constexpr inline ArrayView<T> CreateArrayView(ArenaList<T>& source)
+{
+    return { .count = (u64)source.count, .data = source.items };
+}
+template <typename T>
+[[nodiscard]] constexpr inline ArrayView<const T> CreateArrayView(const ArenaList<T>& source)
+{
+    return { .count = (u64)source.count, .data = source.items };
+}
+
+
+
+//========================
+//      Arena U32 Map
+//========================
+//Fixed capacity u32 -> index map (open addressing). Values have to be >= 0, -1 marks an empty slot
+struct ArenaMap {
+    u32* keys;
+    i32* values;
+    u32 cap;    //power of 2
+};
+
+//max_count: the most keys that will ever be added
+              void ArenaMapInit(Arena* arena, ArenaMap* map, u32 max_count);
+              void ArenaMapAdd(ArenaMap* map, u32 key, i32 value);          //keeps the existing value if the key is already there
+              void ArenaMapSet(ArenaMap* map, u32 key, i32 value);          //adds or overwrites
+[[nodiscard]] i32  ArenaMapGet(const ArenaMap* map, u32 key);               //-1 if not found

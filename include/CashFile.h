@@ -2,6 +2,7 @@
 #include "CashMath.h"
 #include "CashArray.h"
 #include "CashArrayView.h"
+#include "CashMemoryArena.h"
 
 #include <string>
 #include <vector>
@@ -51,6 +52,8 @@ bool FileDelete(FileID ID);
 //Returns true on success
 bool FileRead(const char* path, std::vector<u8>& out_data);
 bool FileRead(const char* path, std::string& out_data);
+//Reads into the arena (needs file size + 1 bytes). A null terminator that is not part of out_data.count is added
+bool FileRead(Arena* arena, const char* path, ArrayView<u8>& out_data);
 //Will create if the file doesn't exist
 bool FileWrite(const char* path, const void* data, const size_t bytes);
 inline bool FileWrite(const char* path, const std::string& data) { return FileWrite(path, data.c_str(), data.size()); };

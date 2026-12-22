@@ -119,6 +119,23 @@ bool FileDelete(FileID id)
     return true;
 }
 
+[[nodiscard]] bool FileRead(Arena* arena, const char* path, ArrayView<u8>& out)
+{
+    out = {};
+    SDL_IOStream* io = SDL_IOFromFile(path, "rb");
+    if (!io)
+        return false;
+    const i64 size = SDL_GetIOSize(io);
+    u8* data = size >= 0 ? (u8*)ArenaPush(arena, (u64)size + 1) : nullptr;
+    const u64 read = data && size ? SDL_ReadIO(io, data, (size_t)size) : 0;
+    SDL_CloseIO(io);
+    if (!data || read != (u64)size)
+        return false;
+    data[size] = 0;
+    out = CreateArrayView(data, (u64)size);
+    return true;
+}
+
 bool FileWrite(const char* path, const void* data, const size_t bytes)
 {
     return SDL_SaveFile(path, data, bytes);

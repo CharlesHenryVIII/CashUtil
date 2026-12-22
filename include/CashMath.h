@@ -180,6 +180,23 @@ MATH_CONSTEXPR_PREFIX ColorI ToColorI(Color c)
     return r;
 }
 
+//0xRRGGBB
+MATH_CONSTEXPR_PREFIX Color ColorFromHex(u32 rgb, float alpha = 1.0f)
+{
+    Color r;
+    r.r = (float)((rgb >> 16) & 0xFF) / 255.0f;
+    r.g = (float)((rgb >>  8) & 0xFF) / 255.0f;
+    r.b = (float)((rgb >>  0) & 0xFF) / 255.0f;
+    r.a = alpha;
+    return r;
+}
+
+MATH_CONSTEXPR_PREFIX Color ColorWithAlpha(Color c, float alpha)
+{
+    c.a = alpha;
+    return c;
+}
+
 
 #pragma pack(push, 1)
 struct Vertex_PTC
@@ -1162,6 +1179,24 @@ Frustum ComputeFrustum(const Mat4& mvProj);
 bool IsBoxInFrustum(const Frustum& f, float* bmin, float* bmax);
 bool SphereVsFrustum(const Sphere& sphere, const Frustum& frustum, bool ignore_near_z = false);
 i32 ManhattanDistance(Vec3I a, Vec3I b);
+
+//Unaligned little endian reads
+MATH_PREFIX u16 ReadU16LE(const u8* p) { return (u16)(p[0] | (p[1] << 8)); }
+MATH_PREFIX u32 ReadU32LE(const u8* p) { return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24); }
+
+//Integer mixer, spreads the bits of k so it can be used as a hash
+MATH_PREFIX u32 HashU32(u32 k)
+{
+    k ^= k >> 16;
+    k *= 0x7feb352dU;
+    k ^= k >> 15;
+    k *= 0x846ca68bU;
+    k ^= k >> 16;
+    return k;
+}
+
+//0 = Sunday, -1 if month or day is out of range. Gregorian calendar
+[[nodiscard]] i32 GetDayOfWeek(i32 year, i32 month, i32 day);
 
 
 //Vec3 ClosestPointOnLineSegment(const Vec3& A, const Vec3& B, const Vec3& Point);

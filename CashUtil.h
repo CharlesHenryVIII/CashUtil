@@ -1,5 +1,9 @@
+#pragma once
+
 #include "include/CashDebug.h"
 #include "include/CashMath.h"
+#include "include/CashLog.h"
+#include "include/CashMemoryArena.h"
 #include "include/CashArrayView.h"
 #include "include/CashArray.h"
 #include "include/CashString.h"
