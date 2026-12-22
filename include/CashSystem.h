@@ -378,7 +378,7 @@ u64 SysGetOsPageSize();
 extern thread_local Arena g_arena;
 
 void* SysReserveMemory(u64 bytes);
-void SysCommitMemory(void* p, u64 bytes);
+bool SysCommitMemory(void* p, u64 bytes);
 bool SysFreeMemory(void* p, u64 bytes);
 
 

@@ -54,10 +54,10 @@ using u64 = uint64_t;
 #define ToGigabytesFloat(value) (ToMegabytesFloat(value) / 1000.0)
 #define ToTerabytesFloat(value) (ToGigabytesFloat(value) / 1000.0)
 
-#define Kibibytes(value) (         (value) * 1024L)
-#define Mebibytes(value) (Kibibytes(value) * 1024L)
-#define Gibibytes(value) (Mebibytes(value) * 1024L)
-#define Tebibytes(value) (Gibibytes(value) * 1024L)
+#define Kibibytes(value) (         (value) * 1024LL)
+#define Mebibytes(value) (Kibibytes(value) * 1024LL)
+#define Gibibytes(value) (Mebibytes(value) * 1024LL)
+#define Tebibytes(value) (Gibibytes(value) * 1024LL)
 
 #define ToKibibytesInt(value) ((u64)(              (value) / 1024.0))
 #define ToMebibytesInt(value) ((u64)(ToKibibytesInt(value) / 1024.0))

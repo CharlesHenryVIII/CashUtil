@@ -1638,15 +1638,15 @@ void* OSReserveMemory(u64 bytes)
     return data;
 }
 
-void OSCommitMemory(void* p, u64 bytes)
+bool OSCommitMemory(void* p, u64 bytes)
 {
-    //u64 distance_to_boundary = u64(p) % s_default_page_size;
     void* result = VirtualAlloc(p, bytes, MEM_COMMIT, PAGE_READWRITE);
     if (result == NULL)
     {
-        DebugPrint("VirtualAlloc failed with error: %i", GetLastError());
+        LOG(LogLevel_Error, "VirtualAlloc failed with error: %i", GetLastError());
         FAIL;
     }
+    return result != NULL;
 }
 
 bool OSFreeMemory(void* p, u64 bytes)
@@ -1654,7 +1654,11 @@ bool OSFreeMemory(void* p, u64 bytes)
     //NOTE(CSH): MEM_RELEASE requires a size of 0 (releases the whole reservation)
     UNUSED(bytes);
     BOOL success = VirtualFree(p, 0, MEM_RELEASE);
-    ASSERT(success != 0);
+    if (success == 0)
+    {
+        LOG(LogLevel_Error, "VirtualFree failed with error: %i", GetLastError());
+        FAIL;
+    }
     DebugPrint("VirtualFree: %s", success ? "succeeded" : "failed");
     return success;
 }

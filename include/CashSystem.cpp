@@ -725,9 +725,9 @@ u64 SysGetOsPageSize()
 
 thread_local Arena g_arena = ArenaAlloc();
 
-void* SysReserveMemory(u64 bytes) { return OSReserveMemory(bytes); };
-void SysCommitMemory(void* p, u64 bytes) { OSCommitMemory(p, bytes); };
-bool SysFreeMemory(void* p, u64 bytes) { return OSFreeMemory(p, bytes); };
+void* SysReserveMemory(u64 bytes)           { return OSReserveMemory(bytes); };
+bool SysCommitMemory(void* p, u64 bytes)    { return OSCommitMemory(p, bytes); };
+bool SysFreeMemory(void* p, u64 bytes)      { return OSFreeMemory(p, bytes); };
 
 
 

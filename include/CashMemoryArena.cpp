@@ -5,25 +5,37 @@
 
 
 
-//Commits more memory to fit "bytes" into the arena
-static bool ArenaCommit(Arena* arena, const u64 bytes)
+//Makes sure at least the first "total_bytes" of the arena are committed, counted from the start of the arena.
+//Does nothing if they already are.
+static bool ArenaCommitTotal(Arena* arena, const u64 total_bytes)
 {
-    VALIDATE_V(bytes, true);//NOTE(CSH): not an actual issue but weird
-    VALIDATE_V(arena->used <= arena->committed, false);
-    const u64 reserved_avail = arena->reserved - arena->used;
-    const u64 committed_unused = arena->committed - arena->used;
-    const u64 committed_avail = arena->reserved - arena->committed;
-    VALIDATE_V(bytes <= reserved_avail, false);
+    if (total_bytes <= arena->committed)
+        return true;
+    VALIDATE_V(total_bytes <= arena->reserved, false);
 
-    const u64 page_size = SysGetOsPageSize();
+    //Commit ahead so that many small pushes only need a few OS calls:
+    //doubles while the arena is small, then grows in steps of max_step
+    constexpr u64 min_step = Kibibytes(64);
+    constexpr u64 max_step = Mebibytes(4);
+    const u64 step = Clamp(arena->committed, min_step, max_step);
 
-    const u64 bytes_needed = bytes - committed_unused;
-    const u64 pages_to_commit = bytes_needed / page_size + 1;
-    const u64 pages_in_bytes = pages_to_commit * page_size;
-    SysCommitMemory(arena->data, arena->committed + pages_in_bytes);
-    arena->committed += pages_in_bytes;
-    ASSERT(arena->committed % page_size == 0);
+    //The OS rounds the reservation up to whole pages, so the last page can always be used
+    const u64 page_mask = SysGetOsPageSize() - 1;
+    const u64 limit  = (arena->reserved + page_mask) & ~page_mask;
+    const u64 wanted = (Max(total_bytes, arena->committed + step) + page_mask) & ~page_mask;
+    const u64 new_committed = Min(wanted, limit);
+
+    if (!SysCommitMemory((u8*)arena->data + arena->committed, new_committed - arena->committed))
+        return false;
+    arena->committed = new_committed;
     return true;
+}
+
+//Makes sure at least "more_bytes" can be used after what is already used
+static bool ArenaCommitMore(Arena* arena, const u64 more_bytes)
+{
+    VALIDATE_V(more_bytes <= arena->reserved - arena->used, false);
+    return ArenaCommitTotal(arena, arena->used + more_bytes);
 }
 
 Arena ArenaAlloc(const u64 reserve_size, const u64 commit_size)
@@ -33,7 +45,9 @@ Arena ArenaAlloc(const u64 reserve_size, const u64 commit_size)
     VALIDATE_VM(arena.data, arena, LogLevel_Error, "Failed to reserve %llu bytes for arena", (unsigned long long)reserve_size);
     arena.reserved = reserve_size;
     if (commit_size)
-        ArenaCommit(&arena, commit_size);
+    {
+        VALIDATE_VM(ArenaCommitTotal(&arena, commit_size), arena, LogLevel_Error, "Failed to commit %llu bytes for arena", (unsigned long long)commit_size);
+    }
     return arena;
 }
 
@@ -81,7 +95,8 @@ void* ArenaPush(Arena* arena, u64 size, u64 alignment)//, bool zero)
 
     if (new_used > arena->committed)
     {
-        VALIDATE_VM(ArenaCommit(arena, new_used), nullptr, LogLevel_Error, "%s: needed: %llu", "Failed to commit memory for Arena", (unsigned long long)size);
+        //new_used - used instead of size: includes the alignment padding
+        VALIDATE_VM(ArenaCommitMore(arena, new_used - arena->used), nullptr, LogLevel_Error, "Failed to commit memory for arena. Needed: %llu", (unsigned long long)size);
     }
     arena->used = new_used;
     return (void*)aligned;

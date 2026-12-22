@@ -51,7 +51,7 @@ void* OSGetDataFromResource(i32* out_size, const i32 resource_id);
 
 u64 OSGetPageSize();
 void* OSReserveMemory(u64 bytes);
-void OSCommitMemory(void* p, u64 bytes);
+bool OSCommitMemory(void* p, u64 bytes);
 bool OSFreeMemory(void* p, u64 bytes);
 
 Guid OSNewGuid();
