@@ -1678,6 +1678,23 @@ void* OSGetDataFromResource(i32* out_size, const i32 resource_id)
     return data;
 }
 
+static BOOL CALLBACK FoundExeIcon(HMODULE module, LPCTSTR type, LPTSTR name, LONG_PTR found)
+{
+    UNUSED(module);
+    UNUSED(type);
+    UNUSED(name);
+    *(bool*)found = true;
+    return FALSE;
+}
+
+//The program was linked with an .ico, the desktop and Explorer show it
+bool OSHasExeIcon()
+{
+    bool found = false;
+    EnumResourceNames(nullptr, RT_GROUP_ICON, FoundExeIcon, (LONG_PTR)&found);
+    return found;
+}
+
 struct SystemInfo {
     SYSTEM_INFO  sys_info;
     bool initialized = false;

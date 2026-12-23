@@ -1,6 +1,7 @@
 #include "CashRendering.h"
 #include "CashDebug.h"
 #include "CashSystem.h"
+#include "CashOS.h"
 #include "resource.h"
 #include "CashArray.h"
 #include "CashLog.h"
@@ -3343,6 +3344,61 @@ void UpdateBackbuffers()
     }
 }
 
+//The images are files (png, ...) of the same icon in different sizes, in any order
+static void SetWindowIcon(ArrayView<const ArrayView<const u8>> app_icons)
+{
+    ZoneScoped;
+    //On Windows SDL already uses the icon of the exe and Windows picks the size it needs from it. SDL_SetWindowIcon()
+    //would replace it with one image that is scaled for everything, so it is only for programs without such an icon.
+    if (OSHasExeIcon())
+        return;
+
+    std::vector<SDL_Surface*> surfaces;
+    std::vector<stbi_uc*> images;
+    //SDL wants the size for a display without scaling first (32 pixels), the others are for high DPI displays
+    const i32 normal_size = 32;
+    u64 first = 0;
+    for (u64 i = 0; i < app_icons.count; i++)
+    {
+        const ArrayView<const u8> icon = app_icons[i];
+        if (!icon.IsValid())
+            continue;
+        Vec2I size;
+        stbi_uc* pixels = stbi_load_from_memory(icon.data, (i32)icon.Bytes(), &size.x, &size.y, nullptr, 4);
+        if (!pixels)
+        {
+            DebugPrint("Warning: Failed to get the pixels of icon: %i", (i32)i);
+            FAIL;
+            continue;
+        }
+        images.push_back(pixels);
+        SDL_Surface* surface = SDL_CreateSurfaceFrom(size.x, size.y, SDL_PIXELFORMAT_RGBA32, pixels, sizeof(u32) * size.x);
+        if (!surface)
+            continue;
+        surfaces.push_back(surface);
+        //the smallest one that is large enough, else the largest one
+        const i32 best = surfaces[first]->w;
+        if (best < normal_size ? size.x > best : (size.x >= normal_size && size.x < best))
+            first = surfaces.size() - 1;
+    }
+
+    if (surfaces.size())
+    {
+        for (u64 i = 0; i < surfaces.size(); i++)
+        {
+            if (i != first)
+                SDL_AddSurfaceAlternateImage(surfaces[first], surfaces[i]);
+        }
+        if (!SDL_SetWindowIcon(gfx.window, surfaces[first]))
+            DebugPrint("Warning: Failed to set the window icon: %s", SDL_GetError());
+    }
+
+    for (SDL_Surface* surface : surfaces)
+        SDL_DestroySurface(surface);
+    for (stbi_uc* pixels : images)
+        stbi_image_free(pixels);
+}
+
 bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons)
 {
     ZoneScoped;
@@ -3560,59 +3616,7 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
 
     SDL_SetWindowPosition(gfx.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 
-    SDL_Surface* icons = nullptr;
-    std::vector<void*> pixels_to_free;
-    std::vector<SDL_Surface*> surfaces_to_free;
-    const i32 min = Min((i32)EmbededIcon_Count, (i32)app_icons.size());
-    for (i32 i = EmbededIcon_Invalid + 1; i < min; i++)
-    {
-        ArrayView<const u8> icon = app_icons[i];
-        if (!icon.data)
-        {
-            DebugPrint("Error: failed to get data from resource: %i", i);
-            FAIL;
-            continue;
-        }
-
-        // ---- Decode PNG from memory ----
-        Vec2I image_size;
-        stbi_uc* pixels = stbi_load_from_memory(
-            (const stbi_uc*)icon.data,
-            (i32)icon.Bytes(),
-            &image_size.x,
-            &image_size.y,
-            nullptr,
-            4
-        );
-        if (!pixels)
-        {
-            DebugPrint("Warning: Failed to get pixels from memory icon_id: %i", i);
-            FAIL;
-            continue;
-        }
-
-
-        //NOTE(CSH): Not sure why the pixels are inverted should be loaded as RGBA8888 but SDL_CreateSurface is seeing them as BGRA8888
-        if (i == EmbededIcon_FullSize)
-        {
-            icons = SDL_CreateSurfaceFrom(image_size.x, image_size.y, SDL_PIXELFORMAT_BGRA8888, pixels, sizeof(u32) * image_size.x);
-        }
-        else
-        {
-            SDL_Surface* temp_icon = SDL_CreateSurfaceFrom(image_size.x, image_size.y, SDL_PIXELFORMAT_BGRA8888, pixels, sizeof(u32) * image_size.x);
-            SDL_AddSurfaceAlternateImage(icons, temp_icon);
-            surfaces_to_free.push_back(temp_icon);
-        }
-        pixels_to_free.push_back(pixels);
-    }
-
-    SDL_SetWindowIcon(gfx.window, icons);
-
-    for (auto& p : surfaces_to_free)
-        SDL_DestroySurface(p);
-    for (auto& p : pixels_to_free)
-        stbi_image_free(p);
-    SDL_DestroySurface(icons);
+    SetWindowIcon(app_icons);
 
     FontInit();
 

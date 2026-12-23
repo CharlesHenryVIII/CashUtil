@@ -642,6 +642,11 @@ void* OSGetDataFromResource(i32* out_size, const i32 resource_id)
     return nullptr;
 }
 
+bool OSHasExeIcon()
+{
+    return false;
+}
+
 Guid OSNewGuid()
 {
     Guid id = {};

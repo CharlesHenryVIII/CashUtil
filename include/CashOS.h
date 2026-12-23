@@ -50,6 +50,7 @@ void OSConvertMultibyteToWideChar(std::wstring& out, const std::string& in, Stri
 void OSConvertWideCharToMultiByte(std::string& out, const std::wstring& in, StringEncoding encoding = StringEncoding_UTF8);
 void OSExpandEnvironemntVariable(std::string& out, const std::string& in);
 void* OSGetDataFromResource(i32* out_size, const i32 resource_id);
+bool OSHasExeIcon();
 
 u64 OSGetPageSize();
 void* OSReserveMemory(u64 bytes);
