@@ -26,6 +26,11 @@
 #define SOKOL_SHDC_IMPL
 #include "CashUtil/include/Shaders/Blit2D.h"
 
+#ifdef TRACY_ENABLE
+#include "TracyC.h"
+#include <unordered_set>
+#endif
+
 Renderer gfx;
 
 struct VertexData {
@@ -366,6 +371,7 @@ bool DeleteSokolTexture(GfxTexture* tex)
 
 bool UpdateTextureInternal(GfxTexture* tex)
 {
+    ZoneScoped;
     VALIDATE_VM(tex, false, LogLevel_Error, "Tried to resize invalid texture");
 
     tex->image = sg_make_image(&tex->image_desc);
@@ -2633,7 +2639,6 @@ void FontRenderUpdate()
     FontLoadsUpdate();
     //Upload data to gpu
     const u32 count = Get2DVertexCount();
-    TracyPlot("2D vertices", (i64)count);
     if (count)
     {
         ZoneScopedN("Uploading 2D vertices");
@@ -2809,7 +2814,7 @@ static bool CanAppendDrawCall(const DrawCallParams& prev, const DrawCallParams& 
     return true;
 }
 
-//No Tracy zone: called hundreds of times per frame, the "Draw calls" plot has the number
+//No Tracy zone: called hundreds of times per frame, the "Sokol draws" plot has the number
 bool CreateDrawCall(const char* name, const DrawCallParams& params)
 {
     if (!s_draws.data)
@@ -2869,7 +2874,6 @@ void RenderDrawCalls()
     ZoneScoped;
 
     FontRenderUpdate();
-    TracyPlot("Draw calls", (i64)s_draw_count);
     SysGpuZone gpu_zone("Draw Calls");
 
     sg_swapchain swapchain = {};
@@ -3049,6 +3053,232 @@ void RenderDrawCalls()
     s_draw_count = 0;
 }
 
+//========================
+//    Sokol Profiling
+//========================
+//Sends what sokol does to Tracy: a zone per pass and debug group, plots with the work of every frame, the memory of
+//images and buffers, and a message when a buffer, shader or pipeline is created.
+//Most hooks are called once per sokol call, not before and after it, so single calls can be counted but not timed.
+#ifdef TRACY_ENABLE
+
+#define MAX_SOKOL_ZONES 16
+
+//Memory pools in Tracy
+static const char* const s_sokol_image_pool = "Sokol images";
+static const char* const s_sokol_buffer_pool = "Sokol buffers";
+
+static struct SokolProfiler {
+    //Reset every frame
+    struct Counters {
+        i64 passes;
+        i64 draws;
+        i64 vertices;
+        i64 pipelines;
+        i64 bindings;
+        i64 uniforms;
+        i64 scissors;
+        i64 dispatches;
+        i64 images_created;
+        i64 upload_bytes;   //images, buffers and uniforms
+    } frame;
+    Counters pass_start;    //values when the current pass began
+
+    //Open zones: passes and debug groups can be nested
+    TracyCZoneCtx zones[MAX_SOKOL_ZONES];
+    i32 zone_count;
+
+    //Ids of everything alive
+    std::unordered_set<u32> images;
+    std::unordered_set<u32> buffers;
+    std::unordered_set<u32> views;
+} s_sokol_profiler;
+
+static void SokolZoneBegin(const char* name)
+{
+    SokolProfiler& s = s_sokol_profiler;
+    if (s.zone_count < MAX_SOKOL_ZONES)
+    {
+        const u64 location = ___tracy_alloc_srcloc_name(__LINE__, __FILE__, strlen(__FILE__), __FUNCTION__, strlen(__FUNCTION__), name, strlen(name), 0);
+        s.zones[s.zone_count] = ___tracy_emit_zone_begin_alloc(location, true);
+    }
+    s.zone_count++;
+}
+
+static void SokolZoneEnd(const char* text = nullptr)
+{
+    SokolProfiler& s = s_sokol_profiler;
+    VALIDATE(s.zone_count > 0);
+    s.zone_count--;
+    if (s.zone_count >= MAX_SOKOL_ZONES)
+        return;
+    if (text)
+        ___tracy_emit_zone_text(s.zones[s.zone_count], text, strlen(text));
+    ___tracy_emit_zone_end(s.zones[s.zone_count]);
+}
+
+static void SokolCreatedMessage(const char* type, const char* label, sg_resource_state state)
+{
+    char text[256];
+    const bool failed = state == SG_RESOURCESTATE_FAILED || state == SG_RESOURCESTATE_INVALID;
+    snprintf(text, sizeof(text), "Sokol: %s %s: %s", failed ? "failed to create" : "created", type, label ? label : "(no label)");
+    TracyMessageC(text, strlen(text), failed ? tracy::Color::Red : tracy::Color::SkyBlue);
+}
+
+//Tracy identifies memory by its address: sokol ids are never 0 and are not reused, so they can take that place
+static void* SokolMemoryAddress(u32 id)
+{
+    return (void*)(uintptr_t)id;
+}
+
+static u64 SokolImageDataBytes(const sg_image_data& data)
+{
+    u64 bytes = 0;
+    for (const sg_range& mip : data.mip_levels)
+        bytes += mip.size;
+    return bytes;
+}
+
+static u64 SokolImageBytes(const sg_image_desc& desc)
+{
+    u64 bytes = 0;
+    for (i32 mip = 0; mip < desc.num_mipmaps; mip++)
+    {
+        const i32 slices = desc.type == SG_IMAGETYPE_3D ? Max(desc.num_slices >> mip, 1) : desc.num_slices;
+        bytes += (u64)sg_query_surface_pitch(desc.pixel_format, Max(desc.width >> mip, 1), Max(desc.height >> mip, 1), 1) * (u64)slices;
+    }
+    return bytes * (u64)Max(desc.sample_count, 1);
+}
+
+static void SokolImageCreated(const sg_image_desc* desc, sg_image image)
+{
+    const sg_resource_state state = sg_query_image_state(image);
+    if (state != SG_RESOURCESTATE_VALID && state != SG_RESOURCESTATE_UNSEALED)
+    {
+        SokolCreatedMessage("image", desc->label, state);
+        return;
+    }
+    s_sokol_profiler.frame.images_created++;    //no message: there can be many
+    s_sokol_profiler.frame.upload_bytes += (i64)SokolImageDataBytes(desc->data);
+    if (s_sokol_profiler.images.insert(image.id).second)
+        TracyAllocN(SokolMemoryAddress(image.id), (size_t)SokolImageBytes(*desc), s_sokol_image_pool);
+}
+
+static void SokolImageDestroyed(sg_image image)
+{
+    if (s_sokol_profiler.images.erase(image.id))
+        TracyFreeN(SokolMemoryAddress(image.id), s_sokol_image_pool);
+}
+
+static void SokolBufferCreated(const sg_buffer_desc* desc, sg_buffer buffer)
+{
+    const sg_resource_state state = sg_query_buffer_state(buffer);
+    SokolCreatedMessage("buffer", desc->label, state);
+    if (state != SG_RESOURCESTATE_VALID && state != SG_RESOURCESTATE_UNSEALED)
+        return;
+    s_sokol_profiler.frame.upload_bytes += (i64)desc->data.size;
+    if (s_sokol_profiler.buffers.insert(buffer.id).second)
+        TracyAllocN(SokolMemoryAddress(buffer.id), desc->size, s_sokol_buffer_pool);
+}
+
+static void SokolBufferDestroyed(sg_buffer buffer)
+{
+    if (s_sokol_profiler.buffers.erase(buffer.id))
+        TracyFreeN(SokolMemoryAddress(buffer.id), s_sokol_buffer_pool);
+}
+
+static void SokolDraw(i32 elements, i32 instances)
+{
+    s_sokol_profiler.frame.draws++;
+    s_sokol_profiler.frame.vertices += (i64)elements * instances;
+}
+
+static void SokolBeginPass(const sg_pass* pass)
+{
+    SokolProfiler& s = s_sokol_profiler;
+    s.frame.passes++;
+    s.pass_start = s.frame;
+    SokolZoneBegin(pass->label ? pass->label : (pass->compute ? "Compute Pass" : "Render Pass"));
+}
+
+static void SokolEndPass()
+{
+    const SokolProfiler& s = s_sokol_profiler;
+    char text[128];
+    snprintf(text, sizeof(text), "%lld draws, %lld vertices", (long long)(s.frame.draws - s.pass_start.draws), (long long)(s.frame.vertices - s.pass_start.vertices));
+    SokolZoneEnd(text);
+}
+
+static void SokolCommit()
+{
+    SokolProfiler& s = s_sokol_profiler;
+    TracyPlot("Sokol passes", s.frame.passes);
+    TracyPlot("Sokol draws", s.frame.draws);
+    TracyPlot("Sokol vertices", s.frame.vertices);
+    TracyPlot("Sokol pipeline changes", s.frame.pipelines);
+    TracyPlot("Sokol binding changes", s.frame.bindings);
+    TracyPlot("Sokol uniform updates", s.frame.uniforms);
+    TracyPlot("Sokol scissor changes", s.frame.scissors);
+    if (s.frame.dispatches)
+        TracyPlot("Sokol dispatches", s.frame.dispatches);
+    TracyPlot("Sokol uploads", s.frame.upload_bytes);
+    TracyPlot("Sokol images created", s.frame.images_created);
+    //These come from pools with a fixed size (sg_desc)
+    TracyPlot("Sokol images alive", (i64)s.images.size());
+    TracyPlot("Sokol views alive", (i64)s.views.size());
+    TracyPlot("Sokol buffers alive", (i64)s.buffers.size());
+    s.frame = {};
+}
+
+static void SokolProfilerInit()
+{
+    TracyPlotConfig("Sokol uploads", tracy::PlotFormatType::Memory, false, true, 0);
+
+    //Not used: alloc_*, dealloc_* and fail_* (only handles, no work), samplers, seal_*, apply_viewport and reset_state_cache
+    sg_trace_hooks hooks = {};
+    hooks.make_image        = [](const sg_image_desc* desc, sg_image image, void*)          { SokolImageCreated(desc, image); };
+    hooks.init_image        = [](sg_image image, const sg_image_desc* desc, void*)          { SokolImageCreated(desc, image); };
+    hooks.destroy_image     = [](sg_image image, void*)                                     { SokolImageDestroyed(image); };
+    hooks.uninit_image      = [](sg_image image, void*)                                     { SokolImageDestroyed(image); };
+    hooks.make_buffer       = [](const sg_buffer_desc* desc, sg_buffer buffer, void*)       { SokolBufferCreated(desc, buffer); };
+    hooks.init_buffer       = [](sg_buffer buffer, const sg_buffer_desc* desc, void*)       { SokolBufferCreated(desc, buffer); };
+    hooks.destroy_buffer    = [](sg_buffer buffer, void*)                                   { SokolBufferDestroyed(buffer); };
+    hooks.uninit_buffer     = [](sg_buffer buffer, void*)                                   { SokolBufferDestroyed(buffer); };
+    hooks.make_view         = [](const sg_view_desc*, sg_view view, void*)                  { s_sokol_profiler.views.insert(view.id); };
+    hooks.init_view         = [](sg_view view, const sg_view_desc*, void*)                  { s_sokol_profiler.views.insert(view.id); };
+    hooks.destroy_view      = [](sg_view view, void*)                                       { s_sokol_profiler.views.erase(view.id); };
+    hooks.uninit_view       = [](sg_view view, void*)                                       { s_sokol_profiler.views.erase(view.id); };
+    hooks.make_shader       = [](const sg_shader_desc* desc, sg_shader shader, void*)       { SokolCreatedMessage("shader", desc->label, sg_query_shader_state(shader)); };
+    hooks.init_shader       = [](sg_shader shader, const sg_shader_desc* desc, void*)       { SokolCreatedMessage("shader", desc->label, sg_query_shader_state(shader)); };
+    hooks.make_pipeline     = [](const sg_pipeline_desc* desc, sg_pipeline pipeline, void*) { SokolCreatedMessage("pipeline", desc->label, sg_query_pipeline_state(pipeline)); };
+    hooks.init_pipeline     = [](sg_pipeline pipeline, const sg_pipeline_desc* desc, void*) { SokolCreatedMessage("pipeline", desc->label, sg_query_pipeline_state(pipeline)); };
+
+    hooks.update_buffer     = [](sg_buffer, const sg_range* data, void*)                    { s_sokol_profiler.frame.upload_bytes += (i64)data->size; };
+    hooks.append_buffer     = [](sg_buffer, const sg_range* data, int, void*)               { s_sokol_profiler.frame.upload_bytes += (i64)data->size; };
+    hooks.update_image      = [](sg_image, const sg_image_data* data, void*)                { s_sokol_profiler.frame.upload_bytes += (i64)SokolImageDataBytes(*data); };
+    hooks.write_buffer_unsealed = [](const sg_write_buffer_desc* desc, void*)               { s_sokol_profiler.frame.upload_bytes += (i64)(desc->size ? desc->size : desc->src.data.size); };
+    hooks.write_image_unsealed  = [](const sg_write_image_desc* desc, void*)                { s_sokol_profiler.frame.upload_bytes += (i64)desc->src.data.size; };
+
+    hooks.begin_pass        = [](const sg_pass* pass, void*)                                { SokolBeginPass(pass); };
+    hooks.end_pass          = [](void*)                                                     { SokolEndPass(); };
+    hooks.apply_scissor_rect = [](int, int, int, int, bool, void*)                          { s_sokol_profiler.frame.scissors++; };
+    hooks.apply_pipeline    = [](sg_pipeline, void*)                                        { s_sokol_profiler.frame.pipelines++; };
+    hooks.apply_bindings    = [](const sg_bindings*, void*)                                 { s_sokol_profiler.frame.bindings++; };
+    hooks.apply_uniforms    = [](int, const sg_range* data, void*)                          { s_sokol_profiler.frame.uniforms++; s_sokol_profiler.frame.upload_bytes += (i64)data->size; };
+    hooks.draw              = [](int, int elements, int instances, void*)                   { SokolDraw(elements, instances); };
+    hooks.draw_ex           = [](int, int elements, int instances, int, int, void*)         { SokolDraw(elements, instances); };
+    hooks.dispatch          = [](int, int, int, void*)                                      { s_sokol_profiler.frame.dispatches++; };
+    hooks.commit            = [](void*)                                                     { SokolCommit(); };
+    hooks.push_debug_group  = [](const char* name, void*)                                   { SokolZoneBegin(name); };
+    hooks.pop_debug_group   = [](void*)                                                     { SokolZoneEnd(); };
+    sg_install_trace_hooks(&hooks);
+}
+
+#else
+
+static void SokolProfilerInit() {}
+
+#endif
+
 bool RenderInitSokol()
 {
     ZoneScoped;
@@ -3080,6 +3310,7 @@ bool RenderInitSokol()
     desc.image_pool_size = 1024;
     desc.view_pool_size = 2048;
     sg_setup(&desc);
+    SokolProfilerInit();
     return result;
 }
 void RenderDestroySokol()
@@ -3562,7 +3793,6 @@ void CashRender()
 
     {
         //Resolve hdr_target to backbuffer
-        ZoneScopedN("Resolve HDR to Backbuffer");
         SysGpuZone gpu_zone("Resolve (waits for vsync)");    //first use of the backbuffer: blocks until it is free
         sg_pass pass = {};
 

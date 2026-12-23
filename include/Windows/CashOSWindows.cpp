@@ -22,6 +22,9 @@
 #include "../CashConsole.h"
 #define SOKOL_IMPL
 #define SOKOL_D3D11
+#ifdef TRACY_ENABLE
+#define SOKOL_TRACE_HOOKS   //The hooks are in CashRendering.cpp
+#endif
 #include "sokol/sokol_gfx.h"
 
 //#include <fstream>
