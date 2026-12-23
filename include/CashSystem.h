@@ -312,6 +312,15 @@ void SysRenderDestroy();
 void SysRenderUpdate(const Vec2I window_size);
 //DO NOT CALL instead use CashRender()
 void SysRenderPresent();
+//Measures the GPU time of everything that is drawn while it exists (shown by Tracy, does nothing without it)
+void SysGpuZoneBegin(const char* name);
+void SysGpuZoneEnd();
+struct SysGpuZone {
+    SysGpuZone(const char* name)    { SysGpuZoneBegin(name); }
+    ~SysGpuZone()                   { SysGpuZoneEnd(); }
+    SysGpuZone(const SysGpuZone&) = delete;
+    SysGpuZone& operator=(const SysGpuZone&) = delete;
+};
 void SysGetRenderEnvironment(sg_environment* env);
 void SysGetRenderSwapchain(sg_swapchain* env);
 

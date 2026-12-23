@@ -1203,6 +1203,7 @@ static struct ConsoleInputHandler : InputHandler
 
 void ConsoleInit(const ArrayView<const char*>& logo)
 {
+    ZoneScoped;
     AddInputHandler(&s_console_input);
 
     s_logo_string = logo;

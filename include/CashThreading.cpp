@@ -45,6 +45,7 @@ Threading::~Threading()
 
     Job* job = m_jobs[0];
     m_jobs.erase(m_jobs.begin());
+    TracyPlot("Jobs waiting", (i64)m_jobs.size());
     return job;
 }
 
@@ -53,6 +54,7 @@ void Threading::SubmitJob(Job* job)
     ZoneScopedN("Submit Job");
     TRACY_LOCK(m_jobVectorMutex);
     m_jobs.push_back(job);
+    TracyPlot("Jobs waiting", (i64)m_jobs.size());
     m_semaphore.release();
 }
 
@@ -77,7 +79,10 @@ i32 Threading::ThreadFunction(ThreadData data)
             ASSERT(*job->status == AsyncStatus_Empty);
             *job->status = AsyncStatus_Fetching;
         }
-        job->RunJob();
+        {
+            ZoneScopedN("Run Job");
+            job->RunJob();
+        }
         if (job->status)
         {
             ASSERT(*job->status == AsyncStatus_Fetching);

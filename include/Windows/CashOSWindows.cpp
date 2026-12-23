@@ -26,6 +26,7 @@
 
 //#include <fstream>
 #include <filesystem>
+#include <optional>
 #include <cwctype>
 #include <format>
 //#include <iostream>
@@ -265,6 +266,7 @@ void* OSGetWindowHandle(SDL_Window* window)
 
 bool OSInit()
 {
+    ZoneScoped;
     //HMODULE modh = GetModuleHandle(NULL);
     //VALIDATE_V(modh != NULL, false);
 
@@ -497,12 +499,78 @@ void DestroyRenderTargets()
     SafeRelease(s_rs.msaa_view);
 }
 
+//======================
+//     GPU profiling
+//======================
+#ifdef TRACY_ENABLE
+
+//Timestamps are invalid now and then (the GPU changed its clock). Tracy drops these, but in a debug build
+//it would also stop the program with an assert.
+#ifndef NDEBUG
+    #define NDEBUG
+    #include "TracyD3D11.hpp"
+    #undef NDEBUG
+    #include <assert.h>
+#else
+    #include "TracyD3D11.hpp"
+#endif
+
+#define MAX_GPU_ZONES 8
+static TracyD3D11Ctx s_gpu_ctx;
+static std::optional<tracy::D3D11ZoneScope> s_gpu_zones[MAX_GPU_ZONES];
+static i32 s_gpu_zone_count;
+
+static void GpuProfilerInit()
+{
+    ZoneScoped;
+    s_gpu_ctx = TracyD3D11Context(s_rs.device, s_rs.device_context);
+    TracyD3D11ContextName(s_gpu_ctx, "D3D11", 5);
+}
+
+static void GpuProfilerDestroy()
+{
+    if (s_gpu_ctx)
+        TracyD3D11Destroy(s_gpu_ctx);
+    s_gpu_ctx = nullptr;
+}
+
+static void GpuProfilerCollect()
+{
+    if (s_gpu_ctx)
+        TracyD3D11Collect(s_gpu_ctx);
+}
+
+void OSGpuZoneBegin(const char* name)
+{
+    if (s_gpu_ctx && s_gpu_zone_count < MAX_GPU_ZONES)
+        s_gpu_zones[s_gpu_zone_count].emplace(s_gpu_ctx, (u32)__LINE__, __FILE__, strlen(__FILE__), __FUNCTION__, strlen(__FUNCTION__), name, strlen(name), true);
+    s_gpu_zone_count++;
+}
+
+void OSGpuZoneEnd()
+{
+    s_gpu_zone_count--;
+    if (s_gpu_zone_count < MAX_GPU_ZONES)
+        s_gpu_zones[s_gpu_zone_count].reset();
+}
+
+#else
+
+static void GpuProfilerInit()               {}
+static void GpuProfilerDestroy()            {}
+static void GpuProfilerCollect()            {}
+void OSGpuZoneBegin(const char* name)       { UNUSED(name); }
+void OSGpuZoneEnd()                         {}
+
+#endif
+
 void UpdateSwapchain(const Vec2I& size)
 {
 }
 
 bool OSRenderInit(const SysRenderInitDesc* desc)
 {
+    ZoneScoped;
     VALIDATE_V(desc,            false);
     VALIDATE_V(desc->size.x > 0, false);
     VALIDATE_V(desc->size.y > 0, false);
@@ -559,10 +627,12 @@ bool OSRenderInit(const SysRenderInitDesc* desc)
     VALIDATE_V(SUCCEEDED(hr) && s_rs.swap_chain && s_rs.device && s_rs.device_context, false);
 
     CreateRenderTargets();
+    GpuProfilerInit();
     return true;
 }
 void OSRenderDestroy()
 {
+    GpuProfilerDestroy();
     DestroyRenderTargets();
     SafeRelease(s_rs.swap_chain);
     SafeRelease(s_rs.device_context);
@@ -598,6 +668,7 @@ void OSRenderUpdate(const Vec2I size)
 void OSRenderPresent()
 {
     s_rs.swap_chain->Present(1, 0);
+    GpuProfilerCollect();
 }
 
 void OSGetRenderEnvironment(sg_environment* env)

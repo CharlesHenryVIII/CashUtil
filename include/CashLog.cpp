@@ -3,6 +3,7 @@
 #include "CashSystem.h"
 //#include "Resource.h"
 #include "CashConsole.h"
+#include "Tracy.hpp"
 
 #include "SDL3/SDL.h"
 #include <cstdint>
@@ -23,8 +24,21 @@ static const char* s_log_level_str[LogLevel_Count] = {
     "Internal",
 };
 
+static void LogToTracy([[maybe_unused]] const LogLevel level, [[maybe_unused]] const char* message)
+{
+#ifdef TRACY_ENABLE
+    u32 color = tracy::Color::LightGray;
+    if (level == LogLevel_Error)
+        color = tracy::Color::Red;
+    else if (level == LogLevel_Warning)
+        color = tracy::Color::Orange;
+    TracyMessageC(message, strlen(message), color);
+#endif
+}
+
 void LogInternal(const char* category, const LogLevel level, const char* message)
 {
+    LogToTracy(level, message);
     SDL_Time ticks;
     SDL_GetCurrentTime(&ticks);
     SDL_DateTime dt;

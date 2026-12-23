@@ -1,9 +1,13 @@
 #include "CashMemoryArena.h"
 #include "CashSystem.h"
 #include "CashLog.h"
+#include "Tracy.hpp"
 
 
 
+
+//Memory pool in Tracy: one allocation per arena with the size that is committed (the reserved size is only address space)
+[[maybe_unused]] static const char* const s_tracy_pool = "Arenas (committed)";
 
 //Makes sure at least the first "total_bytes" of the arena are committed, counted from the start of the arena.
 //Does nothing if they already are.
@@ -25,9 +29,16 @@ static bool ArenaCommitTotal(Arena* arena, const u64 total_bytes)
     const u64 wanted = (Max(total_bytes, arena->committed + step) + page_mask) & ~page_mask;
     const u64 new_committed = Min(wanted, limit);
 
+    ZoneScopedN("Arena Commit");
+    ZoneValue(new_committed - arena->committed);
     if (!SysCommitMemory((u8*)arena->data + arena->committed, new_committed - arena->committed))
         return false;
+    if (arena->committed)
+    {
+        TracyFreeN(arena->data, s_tracy_pool);
+    }
     arena->committed = new_committed;
+    TracyAllocN(arena->data, arena->committed, s_tracy_pool);
     return true;
 }
 
@@ -54,12 +65,23 @@ Arena ArenaAlloc(const u64 reserve_size, const u64 commit_size)
 void ArenaFree(Arena* arena)
 {
     if (arena->data)
+    {
+        ZoneScoped;
+        ZoneValue(arena->committed);
+        if (arena->committed)
+        {
+            TracyFreeN(arena->data, s_tracy_pool);
+        }
         SysFreeMemory(arena->data, arena->reserved);
+    }
     *arena = {};
 }
 
 void ArenaClear(Arena* arena)
 {
+    //Small ones are cleared all the time and take no time
+    ZoneNamedN(zone, "Arena Clear (big)", arena->used >= Mebibytes(1));
+    ZoneValueV(zone, arena->used);
     if (arena->data && arena->used)
         memset(arena->data, 0, arena->used);
     arena->used = 0;

@@ -1487,6 +1487,7 @@ void Get2DMatrix(Mat4& orthographic)
 
 void FontInit()
 {
+    ZoneScoped;
     {
         PipelineParams params = {
             .shader = gfx.blit2d_shader,
@@ -2232,6 +2233,7 @@ static bool HasGlyphInRange(u32 codepoint, u32 first_char, u32 last_char)
 static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams& params)
 {
     ZoneScoped;
+    ZoneTextF("%s, %u px", b->name, params.height_in_pixels);
     b->ok = false;
     const char* name = b->name;
     const u32 first_char = Max(params.first_char, (u32)FONT_CHAR_START);
@@ -2630,6 +2632,7 @@ void FontRenderUpdate()
     FontLoadsUpdate();
     //Upload data to gpu
     const u32 count = Get2DVertexCount();
+    TracyPlot("2D vertices", (i64)count);
     if (count)
     {
         ZoneScopedN("Uploading 2D vertices");
@@ -2805,9 +2808,9 @@ static bool CanAppendDrawCall(const DrawCallParams& prev, const DrawCallParams& 
     return true;
 }
 
+//No Tracy zone: called hundreds of times per frame, the "Draw calls" plot has the number
 bool CreateDrawCall(const char* name, const DrawCallParams& params)
 {
-    ZoneScoped;
     if (!s_draws.data)
         s_draws = ArenaAlloc(Mebibytes(256));
 
@@ -2865,6 +2868,8 @@ void RenderDrawCalls()
     ZoneScoped;
 
     FontRenderUpdate();
+    TracyPlot("Draw calls", (i64)s_draw_count);
+    SysGpuZone gpu_zone("Draw Calls");
 
     sg_swapchain swapchain = {};
     SysGetRenderSwapchain(&swapchain);
@@ -3045,6 +3050,7 @@ void RenderDrawCalls()
 
 bool RenderInitSokol()
 {
+    ZoneScoped;
     SysRenderInitDesc sys_desc = {};
     sys_desc.size = gfx.window_size;
     sys_desc.sample_count = 1;
@@ -3104,6 +3110,7 @@ void UpdateBackbuffers()
 
 bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons)
 {
+    ZoneScoped;
     SDL_Init(SDL_INIT_VIDEO);
 
     {
@@ -3463,6 +3470,7 @@ static struct ImguiInputHandler : InputHandler {
 
 void CashImguiInit()
 {
+    ZoneScoped;
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
@@ -3521,6 +3529,7 @@ void CashRender()
     SysGetRenderSwapchain(&swapchain);
     {
         ZoneScopedN("ImGui Render");
+        SysGpuZone gpu_zone("ImGui");
         sg_pass pass = {};
 #if 1
         pass.compute = false;
@@ -3549,6 +3558,8 @@ void CashRender()
 
     {
         //Resolve hdr_target to backbuffer
+        ZoneScopedN("Resolve HDR to Backbuffer");
+        SysGpuZone gpu_zone("Resolve (waits for vsync)");    //first use of the backbuffer: blocks until it is free
         sg_pass pass = {};
 
         pass.action.colors[0].load_action = SG_LOADACTION_CLEAR;
@@ -3591,7 +3602,10 @@ void CashRender()
         sg_draw(0, 3, 1);
         sg_end_pass();
     }
-    sg_commit();
+    {
+        ZoneScopedN("Commit");
+        sg_commit();
+    }
 
     SysRenderPresent();
 }

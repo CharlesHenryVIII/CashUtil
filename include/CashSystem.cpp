@@ -15,6 +15,7 @@ SysInfo g_sysinfo;
 
 bool CashInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons, const ArrayView<const char*>& logo)
 {
+    ZoneScoped;
     VALIDATE_VM(CashRenderInit(app_name, app_icons), false, LogLevel_Error, "Failed to init Renderer");
     VALIDATE_VM(OSInit(), false, LogLevel_Error, "Failed to init OS");
     CashImguiInit();
@@ -709,6 +710,7 @@ ImFont* SysCreateImguiFont(const ArrayView<const u8> font_data, float font_size)
 
 ImFont* SysLoadFontForImgui(i32 resource_id, float font_size)
 {
+    ZoneScoped;
     i32 size;
     void* data = SysGetDataFromResource(&size, resource_id);
     if (!data || size == 0)
@@ -965,6 +967,8 @@ bool SysRenderInit(const SysRenderInitDesc* desc)   { return OSRenderInit(desc);
 void SysRenderDestroy()                             { OSRenderDestroy(); }
 void SysRenderUpdate(const Vec2I window_size)       { OSRenderUpdate(window_size); }
 void SysRenderPresent()                             { ZoneScoped; OSRenderPresent(); }
+void SysGpuZoneBegin(const char* name)              { OSGpuZoneBegin(name); }
+void SysGpuZoneEnd()                                { OSGpuZoneEnd(); }
 void SysGetRenderEnvironment(sg_environment* env)   { OSGetRenderEnvironment(env); }
 void SysGetRenderSwapchain(sg_swapchain* env)       { OSGetRenderSwapchain(env); }
 
