@@ -93,6 +93,7 @@ template <size_t size>
 
 //ASCII only, independent of the locale
 [[nodiscard]] constexpr bool CharIsDigit(char c)        { return c >= '0' && c <= '9'; }
+[[nodiscard]] constexpr bool CharIsHexDigit(char c)     { return CharIsDigit(c) || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'); }
 [[nodiscard]] constexpr bool CharIsIdentStart(char c)   { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; }
 [[nodiscard]] constexpr bool CharIsIdent(char c)        { return CharIsIdentStart(c) || CharIsDigit(c); }
 [[nodiscard]] constexpr bool CharIsSpace(char c)        { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v'; }
