@@ -423,6 +423,7 @@ bool UpdateTextureInternal(GfxTexture* tex)
 
 void TextureResize(TextureID id, Vec3I new_size)
 {
+    ZoneScoped;
     VALIDATE_M(id.IsValid(), LogLevel_Error, "Tried to resize invalid texture");
     GfxTexture* tex = GetTexture(id);
     VALIDATE_M(tex, LogLevel_Error, "Tried to resize invalid texture");
@@ -3089,14 +3090,17 @@ void RenderDestroySokol()
 
 void UpdateBackbuffers()
 {
+    const Vec3I win = Vec3I(gfx.window_size, 1);
     if (gfx.hdr_target.IsValid())
     {
-        TextureResize(gfx.hdr_target, Vec3I(gfx.window_size, 0));
+        GfxTexture* tex = GetTexture(gfx.hdr_target);
+        if (tex->params.size.xy != win.xy)
+            TextureResize(gfx.hdr_target, win);
     }
     else
     {
         TextureParams params = {
-            .size = Vec3I(gfx.window_size, 0),
+            .size = win,
             .msaa_samples = 1,
             .mip_count = 1,
             .dimension = TextureDimension_2D,

@@ -185,7 +185,7 @@ void StringBuilderAddUtf16      (StringBuilder* b, const u8* utf16le, u64 max_by
 //Byte offset of a character, s.len if there are fewer characters
 [[nodiscard]] u64 Utf8GetOffset(String s, u64 char_index);
 //ZoneText() for a String. Limited because Tracy does not accept texts of 64 KB and more (names in damaged files)
-#define ZoneString(string) ZoneText((string).s, (size_t)Min<u64>((string).len, 4096)
+#define ZoneString(string) ZoneText((string).s, (size_t)Min<u64>((string).len, 4096))
 
 //False if s has bytes that are not UTF-8 (text in an 8 bit code page for example)
 [[nodiscard]] bool Utf8IsValid(String s);
