@@ -35,7 +35,6 @@
 Renderer gfx;
 
 struct VertexData {
-    VertexID data_id;
     sg_vertex_layout_state state = {};
     sg_shader_vertex_attr attr[SG_MAX_VERTEX_ATTRIBUTES] = {};
     VertexParams params[SG_MAX_VERTEX_ATTRIBUTES] = {};
@@ -44,7 +43,7 @@ struct VertexData {
 
 
 static struct GfxDevice {
-    StaticIdArray<VertexData, VertexID, 256> vertex_layouts;
+    StaticIdArray<VertexData, 256> vertex_layouts;
     sg_pass_action pass_action = {};
     sg_pipeline final_render_pipeline = {};
     sg_sampler final_render_sampler = {};
@@ -214,7 +213,7 @@ VertexID CreateVertexLayout(ArrayView<VertexParams> vertex_layout)
     VALIDATE_V(vertex_layout.count < SG_MAX_VERTEX_ATTRIBUTES, VertexID());
     VALIDATE_V(vertex_layout.count, VertexID());
 
-    VertexData* _d = s_gfx.vertex_layouts.CreateNew();
+    VertexData* _d = s_gfx.vertex_layouts.New();
     VALIDATE_V(_d, VertexID());
     VertexData& d = *_d;
 
@@ -277,7 +276,7 @@ VertexID CreateVertexLayout(ArrayView<VertexParams> vertex_layout)
         a.hlsl_sem_index = p.semantic_index;
     }
 
-    return d.data_id;
+    return s_gfx.vertex_layouts.IdOf(&d);
 }
 
 bool DeleteVertexLayout(VertexID id)
@@ -297,7 +296,6 @@ bool DeleteVertexLayout(VertexID id)
 //========================
 
 struct GfxTexture {
-    TextureID data_id;
     sg_image image = {};
     sg_image_desc image_desc = {};
     //SRV (Shader Resource View)
@@ -308,13 +306,13 @@ struct GfxTexture {
     sg_view_desc write_view_desc = {};
     TextureParams params;
 };
-IdArray<GfxTexture, TextureID> s_textures;
+IdArray<GfxTexture> s_textures;
 GfxTexture* GetTexture(TextureID id)
 {
     if (!id.IsValid())
         return nullptr;
-    GfxTexture* a = s_textures.TryGet(id);
-    VALIDATE_VM(a, a, LogLevel_Error, "s_textures.TryGet() couldn't find id: %i:%i", id.index, id.generation);
+    GfxTexture* a = s_textures.Get(id);
+    VALIDATE_VM(a, a, LogLevel_Error, "s_textures.Get() couldn't find id: %i:%i", id.index, id.generation);
     return a;
 }
 
@@ -456,7 +454,7 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
 TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, ArrayView<u8> data[CASH_GFX_MAX_MIPS])
 {
     ZoneScoped;
-    GfxTexture* tex = s_textures.CreateNew();
+    GfxTexture* tex = s_textures.New();
     VALIDATE_V(tex, {});
 
     TextureParams& p = tex->params;
@@ -547,7 +545,7 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
     default: FAIL; break;
     }
     UpdateTextureInternal(tex);
-    return tex->data_id;
+    return s_textures.IdOf(tex);
 }
 
 void DeleteTexture(TextureID& id)
@@ -569,18 +567,17 @@ void DeleteTexture(TextureID& id)
 //========================
 
 struct GfxSampler {
-    SamplerID data_id;
     sg_sampler sampler;
     sg_sampler_desc sampler_desc = {};
     SamplerParams params;
 };
-IdArray<GfxSampler, SamplerID> s_samplers;
+IdArray<GfxSampler> s_samplers;
 GfxSampler* GetSampler(SamplerID id)
 {
     if (!id.IsValid())
         return nullptr;
-    GfxSampler* a = s_samplers.TryGet(id);
-    VALIDATE_VM(a, a, LogLevel_Error, "s_samplers.TryGet() couldn't find id: %i:%i", id.index, id.generation);
+    GfxSampler* a = s_samplers.Get(id);
+    VALIDATE_VM(a, a, LogLevel_Error, "s_samplers.Get() couldn't find id: %i:%i", id.index, id.generation);
     return a;
 }
 
@@ -641,7 +638,7 @@ constexpr sg_compare_func ToSokol(const GpuCompareFunc a)
 SamplerID CreateSampler(const SamplerParams& params)
 {
     ZoneScoped;
-    GfxSampler* sam = s_samplers.CreateNew();
+    GfxSampler* sam = s_samplers.New();
     VALIDATE_V(sam, {});
 
     SamplerParams& p = sam->params;
@@ -661,7 +658,7 @@ SamplerID CreateSampler(const SamplerParams& params)
     sam->sampler_desc.label = p.name.data;
 
     sam->sampler = sg_make_sampler(&sam->sampler_desc);
-    return sam->data_id;
+    return s_samplers.IdOf(sam);
 }
 
 void DeleteSampler(SamplerID& id)
@@ -684,30 +681,29 @@ void DeleteSampler(SamplerID& id)
 
 struct GfxGpuBuffer
 {
-    GpuBufferID data_id;
     sg_buffer buffer;
     GpuBufferParams params;
 };
-IdArray<GfxGpuBuffer, GpuBufferID> s_buffers;
+IdArray<GfxGpuBuffer> s_buffers;
 GfxGpuBuffer* GetGpuBuffer(GpuBufferID id)
 {
     if (!id.IsValid())
         return nullptr;
-    GfxGpuBuffer* a = s_buffers.TryGet(id);
-    VALIDATE_VM(a, a, LogLevel_Error, "s_buffers.TryGet() couldn't find id: %i:%i", id.index, id.generation);
+    GfxGpuBuffer* a = s_buffers.Get(id);
+    VALIDATE_VM(a, a, LogLevel_Error, "s_buffers.Get() couldn't find id: %i:%i", id.index, id.generation);
     return a;
 }
 
 GpuBufferID CreateGpuBuffer(const GpuBufferParams& params)
 {
     ZoneScoped;
-    GfxGpuBuffer* buf = s_buffers.CreateNew();
+    GfxGpuBuffer* buf = s_buffers.New();
     VALIDATE_V(buf, {});
 
     buf->params = params;
     buf->buffer = sg_alloc_buffer();
 
-    return buf->data_id;
+    return s_buffers.IdOf(buf);
 }
 
 void DeleteGpuBuffer(GpuBufferID& id)
@@ -792,18 +788,17 @@ void GpuBufferUpload(GpuBufferID id, const void* data, const size_t in_count, co
 //========================
 
 struct GfxShader {
-    ShaderID data_id;
     ShaderParams params;
     sg_shader shader;
     sg_shader_desc shader_desc;
 };
-IdArray<GfxShader, ShaderID> s_shaders;
+IdArray<GfxShader> s_shaders;
 GfxShader* GetShader(ShaderID id)
 {
     if (!id.IsValid())
         return nullptr;
-    GfxShader* a = s_shaders.TryGet(id);
-    VALIDATE_VM(a, a, LogLevel_Error, "s_shaders.TryGet() couldn't find id: %i:%i", id.index, id.generation);
+    GfxShader* a = s_shaders.Get(id);
+    VALIDATE_VM(a, a, LogLevel_Error, "s_shaders.Get() couldn't find id: %i:%i", id.index, id.generation);
     return a;
 }
 
@@ -941,7 +936,7 @@ sg_sampler_type  GetSokolSamplerType(const sg_image_sample_type a, const bool is
 ShaderID CreateShader(const ShaderParams& params, const sg_shader_desc* shader_desc)
 {
     ZoneScoped;
-    GfxShader* s = s_shaders.CreateNew();
+    GfxShader* s = s_shaders.New();
     VALIDATE_V(s, {});
     ShaderParams& p = s->params;
     p = params;
@@ -949,7 +944,7 @@ ShaderID CreateShader(const ShaderParams& params, const sg_shader_desc* shader_d
     s->shader_desc = *shader_desc;
     s->shader = sg_make_shader(s->shader_desc);
     //
-    return s->data_id;
+    return s_shaders.IdOf(s);
 }
 
 //bool CreateShader(Shader** shader, const char* name, const ShaderParams& params)
@@ -973,7 +968,7 @@ ShaderID CreateShader(const ShaderParams& params, const sg_shader_desc* shader_d
 //    //if (params.compute.text)
 //    //    desc.compute_func = ToSokol(params.compute, "Main", CSH_TOSTRING(D3D11_SHADER_MODEL_COMPUTE));
 //
-//    const VertexData* vd = s_gfx.vertex_layouts.TryGet(params.vertex_layout);
+//    const VertexData* vd = s_gfx.vertex_layouts.Get(params.vertex_layout);
 //    VALIDATE_V(vd, false);
 //    for (i32 i = 0; i < vd->count; i++)
 //    {
@@ -1092,18 +1087,17 @@ void DeleteShader(ShaderID& id)
 
 struct GfxPipeline
 {
-    PipelineID data_id;
     sg_pipeline pipeline;
     sg_pipeline_desc pipe_desc;
     PipelineParams params;
 };
-IdArray<GfxPipeline, PipelineID> s_pipelines;
+IdArray<GfxPipeline> s_pipelines;
 GfxPipeline* GetPipeline(PipelineID id)
 {
     if (!id.IsValid())
         return nullptr;
-    GfxPipeline* a = s_pipelines.TryGet(id);
-    VALIDATE_VM(a, a, LogLevel_Error, "s_pipelines.TryGet() couldn't find id: %i:%i", id.index, id.generation);
+    GfxPipeline* a = s_pipelines.Get(id);
+    VALIDATE_VM(a, a, LogLevel_Error, "s_pipelines.Get() couldn't find id: %i:%i", id.index, id.generation);
     return a;
 }
 
@@ -1259,7 +1253,7 @@ sg_color_mask  ToSokol(const ColorMask a)
 PipelineID CreatePipeline(const PipelineParams& params)
 {
     ZoneScoped;
-    GfxPipeline* pipe = s_pipelines.CreateNew();
+    GfxPipeline* pipe = s_pipelines.New();
     VALIDATE_V(pipe, {});
     PipelineParams& p = pipe->params;
     p = params;
@@ -1270,13 +1264,13 @@ PipelineID CreatePipeline(const PipelineParams& params)
     desc = {};
     desc.compute = false;
     desc.shader = shader->shader;
-    VertexData* vertex_layout = s_gfx.vertex_layouts.TryGet(shader->params.vertex_layout);
+    VertexData* vertex_layout = s_gfx.vertex_layouts.Get(shader->params.vertex_layout);
     desc.layout = vertex_layout->state;
 
     //Depth
     if (depth)
     {
-        VALIDATE_V(depth->image_desc.sample_count == p.msaa_sample_count, false);
+        VALIDATE_V(depth->image_desc.sample_count == p.msaa_sample_count, {});
         desc.depth.pixel_format         = depth->image_desc.pixel_format;
         desc.depth.compare              = ToSokol(p.depth_compare_func);
         desc.depth.write_enabled        = false; //NOTE(CSH): Forced no write for now until needed
@@ -1295,7 +1289,7 @@ PipelineID CreatePipeline(const PipelineParams& params)
         {
             if (const GfxTexture* t = GetTexture(target.texture))
             {
-                VALIDATE_V(t->image_desc.sample_count == p.msaa_sample_count, false);
+                VALIDATE_V(t->image_desc.sample_count == p.msaa_sample_count, {});
 
                 sg_color_target_state& ts = desc.colors[i];
                 ts.pixel_format = t->image_desc.pixel_format;
@@ -1315,7 +1309,7 @@ PipelineID CreatePipeline(const PipelineParams& params)
     desc.alpha_to_coverage_enabled = p.alpha_to_coverage_enabled;
     desc.label = p.name.data;
     pipe->pipeline = sg_make_pipeline(desc);
-    return pipe->data_id;
+    return s_pipelines.IdOf(pipe);
 }
 
 void DeletePipeline(PipelineID& id)
@@ -1339,12 +1333,11 @@ void DeletePipeline(PipelineID& id)
 
 
 struct UniformData {
-    UniformID data_id;
     u32 slot = 0;
     u32 size = 0;
     u8 data[MAX_UNIFORM_BYTES] = {};
 };
-IdArray<UniformData, UniformID> s_uniforms;
+IdArray<UniformData> s_uniforms;
 
 bool _UpdateUniform(UniformData* u, ArrayView<u8> data_array, const u32 slot)
 {
@@ -1353,7 +1346,7 @@ bool _UpdateUniform(UniformData* u, ArrayView<u8> data_array, const u32 slot)
     {
         DebugPrint("Failed to create uniform, uniform too large: %i", data_array.Bytes());
         FAIL;
-        s_uniforms.Erase(u->data_id);
+        s_uniforms.Erase(u);
         return false;
     }
 
@@ -1365,20 +1358,20 @@ bool _UpdateUniform(UniformData* u, ArrayView<u8> data_array, const u32 slot)
 
 UniformID CreateUniform()
 {
-    UniformData* u = s_uniforms.CreateNew();
+    UniformData* u = s_uniforms.New();
     VALIDATE_V(u, {});
-    return u->data_id;
+    return s_uniforms.IdOf(u);
 }
 UniformID CreateUniform(ArrayView<u8> data_array, const u32 slot)
 {
-    UniformData* u = s_uniforms.CreateNew();
+    UniformData* u = s_uniforms.New();
     VALIDATE_V(u, {});
 
     if (!_UpdateUniform(u, data_array, slot))
     {
         return {};
     }
-    return u->data_id;
+    return s_uniforms.IdOf(u);
 }
 void DeleteUniform(UniformID id)
 {
@@ -1386,7 +1379,7 @@ void DeleteUniform(UniformID id)
 }
 bool UpdateUniform(UniformID id, ArrayView<u8> data_array, const u32 slot)
 {
-    UniformData* u = s_uniforms.TryGet(id);
+    UniformData* u = s_uniforms.Get(id);
     if (u)
     {
         return _UpdateUniform(u, data_array, slot);
@@ -1442,8 +1435,6 @@ struct Glyph
 
 struct CashFont
 {
-    FontID data_id;
-
     TextureID texture = {};
     Glyph char_data[FONT_CHAR_COUNT] = {};
     u32 first_char = FONT_CHAR_START;
@@ -1472,7 +1463,7 @@ struct CashFont
     }
 };
 
-static IdArray<CashFont, FontID> s_fonts;
+static IdArray<CashFont> s_fonts;
 
 void Get2DMatrix(Mat4& orthographic)
 {
@@ -2138,7 +2129,7 @@ static float DrawTextInternal(const CashFont* f, ArrayView<const char> text, Vec
 
 void DrawText(ArrayView<const char> string, Vec2 bot_left_p, Color color, FontID font, const SimpleRect& scissor)
 {
-    const CashFont* f = s_fonts.TryGet(font);
+    const CashFont* f = s_fonts.Get(font);
     VALIDATE_M(f, LogLevel_Warning, "Trying to draw text (%.*s) with non-existant font", (i32)string.count, string.data);
     //Matches the original console layout: baseline 2 pixels above the given position
     DrawTextInternal(f, string, { bot_left_p.x, bot_left_p.y - 2.0f }, 1.0f, color, scissor);
@@ -2161,7 +2152,7 @@ void DrawString(Vec2 location, Color color, FontID font, const SimpleRect& sciss
 
 float DrawStringTopLeft(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float scale)
 {
-    const CashFont* f = s_fonts.TryGet(font);
+    const CashFont* f = s_fonts.Get(font);
     if (!f || !text.count)
         return 0.0f;
     const Vec2 baseline = { top_left.x, top_left.y + (float)f->info.ascender * scale };
@@ -2170,7 +2161,7 @@ float DrawStringTopLeft(Vec2 top_left, Color color, FontID font, const SimpleRec
 
 float DrawStringTopLeftLinear(Vec2 top_left, Color color, FontID font, const SimpleRect& scissor, ArrayView<const char> text, float size_px)
 {
-    const CashFont* f = s_fonts.TryGet(font);
+    const CashFont* f = s_fonts.Get(font);
     if (!f || !text.count || size_px <= 0.0f || f->info.size.y <= 0)
         return 0.0f;
     const float scale = size_px / (float)f->info.size.y; //glyph bitmaps are from the atlas size
@@ -2506,11 +2497,11 @@ FontID CreateFont(const char* name, ArrayView<u8> font_data, const FontParams& p
     FontID id = {};
     if (b->ok)
     {
-        CashFont* f = s_fonts.CreateNew();
+        CashFont* f = s_fonts.New();
         if (f)
         {
             FontBuildApply(f, b);
-            id = f->data_id;
+            id = s_fonts.IdOf(f);
         }
     }
     FontBuildFree(b);
@@ -2551,13 +2542,13 @@ FontID CreateFontAsync(const char* name, ArrayView<u8> font_data, const FontPara
     if (s_font_load_count >= MAX_FONT_LOADS)
         return CreateFont(name, font_data, params);
 
-    CashFont* f = s_fonts.CreateNew();
+    CashFont* f = s_fonts.New();
     VALIDATE_VM(f, {}, LogLevel_Error, "%s", "Failed to create new font");
     f->ready = false;
     f->failed = false;
 
     FontLoad* load = new FontLoad();
-    load->id = f->data_id;
+    load->id = s_fonts.IdOf(f);
     load->params = params;
     load->data = font_data;
     snprintf(load->build.name, sizeof(load->build.name), "%s", name ? name : "Font");
@@ -2567,7 +2558,7 @@ FontID CreateFontAsync(const char* name, ArrayView<u8> font_data, const FontPara
     job->load = load;
     job->status = &load->status;
     Threading::GetInstance().SubmitJob(job);
-    return f->data_id;
+    return s_fonts.IdOf(f);
 }
 
 //Main thread, once per frame: uploads finished loads
@@ -2583,7 +2574,7 @@ static void FontLoadsUpdate()
             continue;
         }
         FontBuildLog(&load->build);
-        CashFont* f = load->cancelled ? nullptr : s_fonts.TryGet(load->id);
+        CashFont* f = load->cancelled ? nullptr : s_fonts.Get(load->id);
         if (f)
         {
             if (load->build.ok)
@@ -2600,7 +2591,7 @@ static void FontLoadsUpdate()
 
 AsyncStatus GetAsyncStatus(FontID id)
 {
-    const CashFont* f = s_fonts.TryGet(id);
+    const CashFont* f = s_fonts.Get(id);
     if (!f)
         return AsyncStatus_Empty;
     if (f->ready)
@@ -2615,7 +2606,7 @@ u32 GetFontGeneration()
 
 void DeleteFont(FontID& id)
 {
-    CashFont* f = s_fonts.TryGet(id);
+    CashFont* f = s_fonts.Get(id);
     if (!f)
         return;
     //A running load keeps its memory until the job finished (freed in FontLoadsUpdate)
@@ -2655,15 +2646,16 @@ void FontRenderUpdate()
 
 const FontInfo& GetFontInfo(FontID id)
 {
-    const CashFont* f = s_fonts.TryGet(id);
-    VALIDATE_VM(f, (s_fonts.data[0]).info, LogLevel_Error, "Failed to get font: %i", id.e);
+    const CashFont* f = s_fonts.Get(id);
+    static const FontInfo s_no_font = {};
+    VALIDATE_VM(f, s_no_font, LogLevel_Error, "Failed to get font: %u:%u", id.index, id.generation);
     return f->info;
 }
 
 i32 CalcFontWidth(FontID id, u64 count, const char* s)
 {
-    const CashFont* f = s_fonts.TryGet(id);
-    VALIDATE_VM(f, 0, LogLevel_Error, "Failed to get font: %i", id.e);
+    const CashFont* f = s_fonts.Get(id);
+    VALIDATE_VM(f, 0, LogLevel_Error, "Failed to get font: %u:%u", id.index, id.generation);
     if (!f->ready)
         return 0;
 
@@ -2675,8 +2667,8 @@ i32 CalcFontWidth(FontID id, u64 count, const char* s)
 
 const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
 {
-    const CashFont* f = s_fonts.TryGet(id);
-    VALIDATE_VM(f, nullptr, LogLevel_Error, "Failed to get font: %i", id.e);
+    const CashFont* f = s_fonts.Get(id);
+    VALIDATE_VM(f, nullptr, LogLevel_Error, "Failed to get font: %u:%u", id.index, id.generation);
     if (!f->ready)
         return nullptr;
 
@@ -2694,7 +2686,7 @@ const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc)
 
 float CalcFontWidthLinear(FontID id, ArrayView<const char> text, float size_px)
 {
-    const CashFont* f = s_fonts.TryGet(id);
+    const CashFont* f = s_fonts.Get(id);
     if (!f || !f->ready)
         return 0.0f;
     float em = 0.0f;
@@ -2705,7 +2697,7 @@ float CalcFontWidthLinear(FontID id, ArrayView<const char> text, float size_px)
 
 u64 FontGetIndexAtXLinear(FontID id, ArrayView<const char> text, float size_px, float x)
 {
-    const CashFont* f = s_fonts.TryGet(id);
+    const CashFont* f = s_fonts.Get(id);
     if (!f || !f->ready || x <= 0.0f || size_px <= 0.0f)
         return 0;
     //Compared in ems so the result does not depend on size_px when x scales with it
@@ -2724,7 +2716,7 @@ u64 FontGetIndexAtXLinear(FontID id, ArrayView<const char> text, float size_px, 
 
 u64 FontGetIndexAtX(FontID id, ArrayView<const char> text, float x)
 {
-    const CashFont* f = s_fonts.TryGet(id);
+    const CashFont* f = s_fonts.Get(id);
     if (!f || !f->ready || x <= 0.0f)
         return 0;
     float pen = 0.0f;
@@ -2835,7 +2827,6 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params)
     VALIDATE_V(draw, false);
     new (draw) DrawCall();
     s_draw_count++;
-    draw->data_id = DrawID((u32)s_draw_count);
     draw->name.CopyReplaceFrom(name);
     draw->params = params;
 
@@ -3003,7 +2994,7 @@ void RenderDrawCalls()
         for (i32 i = 0; i < params.uniforms.used; i++)
         {
             const UniformID id = params.uniforms[i];
-            UniformData* u = s_uniforms.TryGet(id);
+            UniformData* u = s_uniforms.Get(id);
             if (!u)
             {
                 DebugPrint("Error: Failed to get uniform index: %i gen: %i", id.index, id.generation);
@@ -3552,7 +3543,7 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
         SysGetRenderSwapchain(&swapchain);
         GfxShader* shader = GetShader(gfx.blit2d_shader);
 
-        VertexData* vertex_layout = s_gfx.vertex_layouts.TryGet(shader->params.vertex_layout);
+        VertexData* vertex_layout = s_gfx.vertex_layouts.Get(shader->params.vertex_layout);
         sg_pipeline_desc desc = {
             .shader = shader->shader,
             .layout = vertex_layout->state,

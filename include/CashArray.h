@@ -2,426 +2,435 @@
 #include "CashMath.h"
 #include "CashMemoryArena.h"
 #include "CashArrayView.h"
-//#include "CashConsole.h"
 
-typedef u16 DataIDIndex;
-typedef u16 DataIDGen;
-#define DATAID_TYPE(__name)                                         \
-union __name {                                                      \
-    u32 e;                                                          \
-    struct {                                                        \
-        DataIDIndex index;                                          \
-        DataIDGen   generation;                                     \
-    };                                                              \
-    constexpr bool IsValid() const { return e > 0; };               \
-    __name(u16 _i, u16 _gen) : index(_i), generation(_gen) {};      \
-    __name(u32 _e) : e(_e) {};                                      \
-    __name() = default;                                             \
-                                                                    \
-    friend inline [[nodiscard]] bool operator==(__name a, __name b) \
-    {                                                               \
-        return a.e == b.e;                                          \
-    }                                                               \
-    friend inline [[nodiscard]] bool operator!=(__name a, __name b) \
-    {                                                               \
-        return a.e != b.e;                                          \
-    }                                                               \
+#include <new>
+#include <string.h>
+#include <type_traits>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
+
+//========================
+//        IdArray
+//========================
+//All elements are in one flat array, and an ID is an index into it plus a generation.
+//An ID stops working once its element is erased. Elements don't have to store their own ID.
+//
+//  IdArray<Enemy>            enemies;          //room for 65536, commits memory as it grows
+//  IdArray<Enemy>            enemies(1000000); //same with room for 1M
+//  StaticIdArray<Enemy, 256> enemies;          //all memory is inside the struct
+//
+//  Enemy* e = enemies.New(x, y);           //constructs Enemy(x, y), nullptr if out of room
+//  DataID<Enemy> id = enemies.IDOf(e);     //store this if you need to keep a reference
+//  Enemy* same = enemies.Get(id);          //nullptr once that enemy has been erased
+//
+//  for (Enemy* e : enemies)
+//  {
+//      if (e->hp <= 0)
+//          enemies.Erase(e);               //takes a pointer or an ID, runs the destructor
+//  }
+//
+//  void UpdateEnemies(IdArrayBase<Enemy>* enemies);    //accepts both
+//
+//How it works:
+//  slots: [ id | item ][ id | item ][ id | item ]...     Get() is slots[id.index] and one compare
+//  live:  1 bit per slot                                 only loops read it, to skip the holes
+//
+//Rules:
+//  - Elements never move. A pointer is good until that element is erased.
+//  - New() and Erase() on anything are safe inside the loop. Erased elements are never visited.
+//    Elements created during the loop may or may not be visited, and the loop always ends.
+//  - Constructors and destructors can use the array they are in. An element can't be erased before its
+//    constructor is done: Erase() returns false.
+//  - Clear() and the array's destructor destruct every element. New() returns nullptr while that happens.
+//    Destroying an array of structs without a destructor only releases the memory, whatever the count.
+//  - Once the last element is erased, the array fills up from the first slot again.
+//  - A global IdArray is a compile-time constant, ready before any code runs. Globals are destructed
+//    after main() returns, in no defined order between .cpp files. If your elements' destructors use other
+//    globals, Clear() before main() returns.
+//  - The constructor has to run, so don't malloc or memset a struct that contains one. Zeroed memory
+//    acts as an array with no room: New() returns nullptr.
+//  - Running out of memory is logged and asserts inside Arena, then New() returns nullptr.
+//    A full array only returns nullptr.
+//  - A slot's generation wraps after 2^31 uses. An ID kept that long can match a new element.
+//  - Not thread safe. If a constructor throws, its slot is never used again.
+
+#define foreach(it__, idarray__) for (auto* it__ : (idarray__))
+
+//The loop and Erase() are only fast when these are inlined, and MSVC doesn't do that on its own
+#if defined(_MSC_VER)
+#define _IDARRAY_INLINE __forceinline
+#else
+#define _IDARRAY_INLINE inline __attribute__((always_inline))
+#endif
+
+constexpr u32 _idarray_default_count = 65536;
+constexpr u32 _idarray_max_count     = 0xFFFFFFC0;    //largest multiple of 64 that fits an index
+constexpr u32 _idarray_no_slot       = 0xFFFFFFFF;    //end of the free list, never a real index
+
+//Index of the lowest set bit, `bits` can't be 0. CashUtil has no function for this, and nothing inlines
+//std::countr_zero in debug builds
+[[nodiscard]] inline u32 _IdArrayFirstBit(u64 bits)
+{
+#if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
+    return (u32)_tzcnt_u64(bits); //CPUs without it run it as bsf, which is the same for anything but 0
+#elif defined(_MSC_VER) && !defined(__clang__)
+    unsigned long index;
+    if (_BitScanForward(&index, (unsigned long)bits))
+        return (u32)index;
+    _BitScanForward(&index, (unsigned long)(bits >> 32));
+    return (u32)index + 32;
+#else
+    return (u32)__builtin_ctzll(bits);
+#endif
+}
+
+//Same layout idea as DATAID_TYPE, but twice as big, and typed so a DataID<Bullet> can't be passed to an
+//IdArray<Enemy>. Zeroed is the null ID
+template <typename T>
+union DataID
+{
+    u64 e; //written as a whole: reading an ID right after writing its halves stalls the CPU
+    struct {
+        u32 index;
+        u32 generation; //odd for every real ID, 0 for the null ID
+    };
+    DataID() = default;
+    constexpr DataID(u32 _index, u32 _generation) : e((u64)_generation << 32 | _index) {}
+
+    [[nodiscard]] constexpr bool IsValid() const { return e != 0; }
+    [[nodiscard]] friend constexpr bool operator==(DataID a, DataID b) { return a.e == b.e; }
 };
 
-#define foreach(it__, idarray__) for (auto it__ = (idarray__).Iterate(); (idarray__.NextValidElement(&it__));)
-
-//NOTE(CSH): This is to get around recursive includes
-void* _IdArrayReserve(u64 bytes);
-void _IdArrayCommit(void* p, u64 bytes);
-bool _IdArrayFree(void* p, u64 bytes);
-
-constexpr u16 _idarray_invalid_index = -1;
-
-#define PAGESIZE 4096
-template <typename T, typename TID>
-struct IdArray
+//Everything both types share. Use it for parameters: it can't be created on its own
+template <typename T>
+struct IdArrayBase
 {
-    IdArray()
+    //Never constructed as a whole, only `item` is. The ID comes first so that it's in the same cache line
+    //as the start of the item
+    struct Slot {
+        DataID<T> id;   //in use: its own ID. free: index of the next free slot and an even generation
+        T         item;
+    };
+    static constexpr u64 item_offset = Max(sizeof(DataID<T>), alignof(T));
+
+    //Read these freely, but don't write to them
+    Slot* slots       = nullptr;
+    u32   slot_count  = 0;  //slots handed out so far (high water mark)
+    u32   count       = 0;  //live elements
+    u64*  live        = nullptr; //bit i is set when slots[i] holds a constructed element
+    u32   first_free  = _idarray_no_slot;
+    u32   free_count  = 0;  //erased slots waiting for reuse
+    u32   ready_count = 0;  //slots that have memory and an ID
+    u32   capacity;         //most elements this array can ever hold
+    Arena arena       = {}; //IdArray: owns the memory. StaticIdArray: unused
+
+    //Copying would give two owners of the same memory
+    IdArrayBase(const IdArrayBase&) = delete;
+    IdArrayBase& operator=(const IdArrayBase&) = delete;
+
+    //Destructs every element but keeps the memory. All existing IDs go dead
+    void Clear()
     {
-        data = (T*)_IdArrayReserve(sizeof(T) * max_elements);
-        const u16 initial_elements = 64;
-        u32 requested_size = sizeof(T) * initial_elements;
-        CommitMoreMemory(requested_size);
-
-        for (u16 i = 0; i < initial_elements; i++)
+        //Without any room New() returns nullptr, so a destructor can't leave a new element behind
+        const u32 room = capacity;
+        capacity = 0;
+        for (u32 word = 0; word * 64 < slot_count; word++)
         {
-            if (i + 1 == initial_elements)
-                data[i].data_id.index = _idarray_invalid_index;
-            else
-                data[i].data_id.index = i + 1;
-
-            data[i].data_id.generation = 1;
+            //A destructor can erase others. EraseSlot() does nothing for those
+            for (u64 bits = live[word]; bits; bits &= bits - 1)
+                EraseSlot(word * 64 + _IdArrayFirstBit(bits));
         }
+        capacity = room;
     }
+
+    //Constructs a new element with T(args...). Plain structs come back zeroed from New().
+    //Returns nullptr when the array is full or memory runs out
+    template <typename... Args>
+    T* New(Args&&... args)
+    {
+        if (count >= capacity)
+            return nullptr;
+
+        u32 index = first_free;
+        if (index != _idarray_no_slot)
+        {
+            first_free = slots[index].id.index;
+            free_count--;
+        }
+        else
+        {
+            if (slot_count == ready_count && !AddSlots())
+                return nullptr;
+            index = slot_count++;
+        }
+
+        Slot* slot = &slots[index];
+        slot->id = DataID<T>(index, slot->id.generation + 1); //even -> odd
+
+        //Goes live after the constructor, so a constructor can use IDOf(this) or call New()
+        //on this same array and a loop never sees a half-built element
+        T* item = ::new ((void*)&slot->item) T((Args&&)args...);
+        FlagSet(live[index / 64], 1ull << (index % 64));
+        count++;
+        return item;
+    }
+
+    //Destructs the element. Returns false if it was already gone
+    bool Erase(DataID<T> id)
+    {
+        return Get(id) && EraseSlot(id.index);
+    }
+
+    bool Erase(T* item) { return Erase(IdOf(item)); }
+
+    //Returns nullptr if the element was erased or the ID is null.
+    //One compare is enough: a free slot never holds its own index, so no ID can match it
+    [[nodiscard]] T* Get(DataID<T> id) const
+    {
+        if (id.index < slot_count && slots[id.index].id == id)
+            return &slots[id.index].item;
+        return nullptr;
+    }
+
+    //`item` must be a pointer that came from this array. Returns the null ID if it was erased
+    [[nodiscard]] DataID<T> IdOf(const T* item) const
+    {
+        if (!item)
+            return DataID<T>(0, 0);
+        const Slot* slot = (const Slot*)((const u8*)item - item_offset);
+        const DataID<T> id = slot->id;
+        if (id.generation % 2 == 0)
+            return DataID<T>(0, 0);
+        ASSERT(id.index < slot_count && &slots[id.index] == slot); //not from this array
+        return id;
+    }
+
+    //for (T* item : array). Looks at 64 slots at a time. Without holes it steps from slot to slot, otherwise
+    //it jumps from bit to bit. The ID says if a slot was erased since its bits were read
+    struct End {};
+    struct Iterator {
+        const IdArrayBase* array;
+        u32              word;          //next one to read
+        u32              word_count;    //fixed at the start, so that a loop that creates elements ends
+        u64              bits;          //left to visit in this word
+        Slot*            first;         //slot of this word's lowest bit
+        Slot*            slot;          //nullptr at the end
+        Slot*            run_end;       //end of the slots without holes, nullptr when jumping
+
+        T*   operator*() const { return &slot->item; }
+        bool operator!=(End) const { return slot != nullptr; }
+        _IDARRAY_INLINE void operator++()
+        {
+            do
+            {
+                if (slot + 1 < run_end)
+                    slot++;
+                else if (bits)
+                    JumpToNextBit();
+                else if (!ReadNextWord())
+                    return;
+            } while (slot->id.generation % 2 == 0);
+        }
+        _IDARRAY_INLINE void JumpToNextBit()
+        {
+            slot = &first[_IdArrayFirstBit(bits)];
+            bits &= bits - 1; //clears that bit
+        }
+        _IDARRAY_INLINE bool ReadNextWord()
+        {
+            run_end = nullptr;
+            while (word < word_count)
+            {
+                bits = array->live[word];
+                first = &array->slots[word * 64];
+                word++;
+                if (!bits)
+                    continue;
+                if ((bits & (bits + 1)) != 0)
+                {
+                    JumpToNextBit();
+                    return true;
+                }
+                //Only ones from bit 0 up: no holes
+                slot = first;
+                run_end = first + (bits == ~0ull ? 64 : _IdArrayFirstBit(~bits));
+                bits = 0;
+                return true;
+            }
+            slot = nullptr;
+            return false;
+        }
+    };
+    _IDARRAY_INLINE Iterator begin() const
+    {
+        Iterator it = { this, 0, (u32)(((u64)slot_count + 63) / 64), 0, nullptr, nullptr, nullptr };
+        it.ReadNextWord();
+        return it;
+    }
+    End end() const { return {}; }
+
+    //Internal
+
+    //The slot has to be in use. Returns false if its constructor is still running
+    _IDARRAY_INLINE bool EraseSlot(u32 index)
+    {
+        Slot* slot = &slots[index];
+        const u64 bit = 1ull << (index % 64);
+        const u64 bits = live[index / 64];
+        if (!FlagExists(bits, bit))
+            return false;
+        live[index / 64] = bits & ~bit;
+        count--;
+
+        const u32 generation = slot->id.generation + 1; //odd -> even
+        if constexpr (!std::is_trivially_destructible_v<T>)
+        {
+            //Dead before the destructor and reusable only after it, so a destructor can call
+            //New() or Erase() on this same array
+            slot->id = DataID<T>(_idarray_no_slot, generation);
+            slot->item.~T();
+        }
+#ifdef _DEBUG
+        memset((void*)&slot->item, 0xFF, sizeof(T)); //makes use of a stale pointer obvious
+#endif
+        if (free_count + 1 == slot_count)
+        {
+            //Every other slot is free too. Starting over keeps the elements in order and close together
+            slot->id = DataID<T>(_idarray_no_slot, generation);
+            first_free = _idarray_no_slot;
+            free_count = 0;
+            slot_count = 0;
+            return true;
+        }
+        slot->id = DataID<T>(first_free, generation);
+        first_free = index;
+        free_count++;
+        return true;
+    }
+
+    //Makes more slots usable. A new slot has the null ID
+    bool AddSlots()
+    {
+        //In a struct every new slot gets written here, so a small array shouldn't pay for slots it never uses
+        const u32 step = in_struct ? 4 : (u32)Clamp<u64>(Kibibytes(64) / sizeof(Slot), 1, 64);
+        const u32 more = Min(capacity - ready_count, step);
+        if (!more)
+            return false;
+        if (in_struct)
+        {
+            for (u32 i = 0; i < more; i++)
+                slots[ready_count + i].id = DataID<T>(0, 0);
+        }
+        else
+        {
+            if (!live && !ReserveAll())
+                return false;
+            Slot* added = ArenaPushArray(&arena, more, Slot); //always zeroed
+            if (!added)
+                return false;
+            if (!slots)
+                slots = added;
+            ASSERT(added == slots + ready_count);
+        }
+        ready_count += more;
+        return true;
+    }
+
+    //Happens on the first New(), so that the constructor can be a constant.
+    //[ live | slots ]  `live` is only 1 bit per element, so it's pushed whole
+    bool ReserveAll()
+    {
+        const u64 words = ((u64)capacity + 63) / 64;
+        const u64 bytes = words * sizeof(u64) + alignof(Slot) + (u64)capacity * sizeof(Slot);
+        if ((size_t)bytes != bytes)
+            return false; //too big for a 32-bit build
+        arena = ArenaAlloc(bytes);
+        if (!arena.IsValid())
+            return false;
+        live = ArenaPushArray(&arena, words, u64);
+        if (!live)
+            ArenaFree(&arena);
+        return live != nullptr;
+    }
+
+    const bool in_struct;
+
+protected:
+    constexpr IdArrayBase(u32 max_count, bool _in_struct) : capacity(max_count), in_struct(_in_struct) {}
+    ~IdArrayBase() = default; //each type below cleans up after itself
+
+    void DestructAll()
+    {
+        if constexpr (!std::is_trivially_destructible_v<T>)
+            Clear();
+        capacity = 0;
+    }
+};
+
+//Reserves address space for max_count elements on the first New(), then commits as it grows.
+//Reserving is close to free, so go big if the default is too small
+template <typename T>
+struct IdArray : IdArrayBase<T>
+{
+    constexpr IdArray() : IdArray(_idarray_default_count) {}
+    constexpr explicit IdArray(u32 max_count) : IdArrayBase<T>(Min(max_count, _idarray_max_count), false) {}
+
     ~IdArray()
     {
-        for (auto a = Iterate(); NextValidElement(&a);)
-        {
-            Erase(a->data_id);
-        }
-        _IdArrayFree(data, 0);
+        this->DestructAll();
+        ArenaFree(&this->arena);
     }
-
-    bool IsEmpty() const { return highest_active == _idarray_invalid_index; };
-
-    [[nodiscard]] T* TryGet(const TID id)
-    {
-        if (id.index <= highest_active)
-        {
-            if (data[id.index].data_id.generation == id.generation)
-            {
-                return &data[id.index];
-            }
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] const T* TryGet(const TID id) const
-    {
-        if (id.index <= highest_active)
-        {
-            if (data[id.index].data_id.generation == id.generation)
-            {
-                return &data[id.index];
-            }
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] T* CreateNew()
-    {
-        TID id;
-        if (first_inactive == _idarray_invalid_index)
-        {
-            highest_active++;
-            id.index = highest_active;
-            id.generation = data[id.index].data_id.generation;// = 1;
-        }
-        else
-        {
-            id.index = first_inactive;
-            id.generation = data[first_inactive].data_id.generation;
-            first_inactive = data[first_inactive].data_id.index;
-        }
-
-        if (id.index >= committed_memory_until_index)
-        {
-            //Grow by at least one element (sizeof(T) can be bigger than a page), doubling to keep commits rare
-            const u64 wanted = Clamp((u64)committed_memory_until_index * 2, (u64)id.index + 1, (u64)max_elements);
-            CommitMoreMemory(wanted * sizeof(T));
-        }
-
-        new (&data[id.index]) T();
-        data[id.index].data_id = id;
-        return &data[id.index];
-    }
-
-    bool Erase(const TID id)
-    {
-        T* element = TryGet(id);
-        if (element)
-        {
-            TID this_id = element->data_id;
-
-            if (this_id.index == highest_active)
-            {
-                T* previous_element = element;
-                if (PreviousValidElement(&previous_element))
-                {
-                    highest_active = previous_element->data_id.index;
-                }
-                else
-                {
-                    //NOTE(CSH): You get here by deleting every element in the id array.
-                    //Usually done when the IdArray destructor is called
-                    //FAIL; //is it valid to be here?
-                    highest_active = _idarray_invalid_index;
-                    first_inactive = _idarray_invalid_index;
-                }
-            }
-
-            element->~T();
-            this_id.generation++;
-            if (this_id.generation == 0)
-                this_id.generation = 1;
-            //ERROR(CSH): Not setting INDEX!!??
-
-#ifdef _DEBUG
-            memset(element, 0xFF, sizeof(T));
-#endif
-
-            element->data_id = TID(first_inactive, this_id.generation);
-            first_inactive = (highest_active == _idarray_invalid_index) ? highest_active : id.index;
-            return true;
-        }
-        return false;
-    }
-
-    T* Iterate() const
-    {
-        return nullptr;
-        if (IsEmpty())
-            return nullptr;
-        for (u16 i = 0; i <= highest_active; i++)
-        {
-            if (IsValid(i))
-                return &data[i];
-        }
-        return nullptr;
-    }
-
-
-    bool IsValid(u16 index) const
-    {
-        return data[index].data_id.index == index;
-    }
-
-    bool NextValidElement(T** element) const
-    {
-        u16 start = 0;
-        if (!element || !*element)
-            start = 0;
-        else
-            start = (*element)->data_id.index + 1;
-        if (highest_active == u16(-1))
-            return false;
-        for (u16 i = start; i <= highest_active; i++)
-        {
-            if (IsValid(i))
-            {
-                *element = &data[i];
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool PreviousValidElement(T** element)
-    {
-        if (element && *element)
-        {
-            for (u16 i = (*element)->data_id.index - 1; i != _idarray_invalid_index; i--)
-            {
-                if (IsValid(i))
-                {
-                    *element = &data[i];
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
- private:
-        void CommitMoreMemory(u64 requested_size)
-        {
-            const u64 page_count = (requested_size + PAGESIZE - 1) / PAGESIZE;
-            const u64 bytes = page_count * PAGESIZE;
-            _IdArrayCommit(data, bytes);
-            committed_memory_until_index = (u16)Min(bytes / sizeof(T), (u64)max_elements);
-        }
-public:
-
-    T* data;
-    u16 first_inactive = _idarray_invalid_index;
-    u16 highest_active = _idarray_invalid_index;
-    u16 committed_memory_until_index = _idarray_invalid_index;
-    const static u16 max_elements = -2;
 };
 
-
-template <typename T, typename TID, u16 _size>
-struct StaticIdArray
+//Holds exactly N elements inside the struct itself, so it lives wherever you declare it
+template <typename T, u32 N>
+struct StaticIdArray : IdArrayBase<T>
 {
-    StaticIdArray()
-    {
-        memset(storage, 0xFF, sizeof(storage));
-    }
-    ~StaticIdArray()
-    {
-        for (auto a = Iterate(); NextValidElement(&a);)
-        {
-            Erase(a->data_id);
-        }
-    }
+    static_assert(N > 0 && N <= _idarray_max_count, "bad element count");
+    typedef typename IdArrayBase<T>::Slot Slot;
 
-    [[nodiscard]] T* TryGet(const TID id)
+    u64 live_storage[(N - 1) / 64 + 1] = {};
+    alignas(Slot) u8 slot_storage[(u64)N * sizeof(Slot)];
+
+    StaticIdArray() : IdArrayBase<T>(N, true) //the slots are left uninitialized on purpose, see AddSlots()
     {
-        if (id.index <= highest_active)
-        {
-            T* d =  GetData();
-            if (d[id.index].data_id.generation == id.generation)
-            {
-                return &d[id.index];
-            }
-        }
-        return nullptr;
+        this->live = live_storage;
+        this->slots = (Slot*)slot_storage;
     }
 
-    [[nodiscard]] const T* TryGet(const TID id) const
-    {
-        if (id.index <= highest_active)
-        {
-            const T* d =  GetData();
-            if (d[id.index].data_id.generation == id.generation)
-            {
-                return &d[id.index];
-            }
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] T* CreateNew()
-    {
-        TID id;
-        T* d = GetData();
-        if (first_inactive == (u16)-1)
-        {
-            highest_active++;
-            id.index = highest_active;
-            id.generation = 1;
-        }
-        else
-        {
-            id.index = first_inactive;
-            id.generation = d[first_inactive].data_id.generation;
-            first_inactive = d[first_inactive].data_id.index;
-        }
-
-        new (&d[id.index]) T();
-        d[id.index].data_id = id;
-        return &d[id.index];
-    }
-
-    bool Erase(const TID id)
-    {
-        T* element = TryGet(id);
-        if (element)
-        {
-            TID this_id = element->data_id;
-
-            if (this_id.index == highest_active)
-            {
-                T* previous_element = element;
-                if (PreviousValidElement(&previous_element))
-                {
-                    highest_active = previous_element->data_id.index;
-                }
-                else
-                {
-                    //NOTE(CSH): You get here by deleting every element in the id array.
-                    //Usually done when the IdArray destructor is called
-                    //FAIL; //is it valid to be here?
-                    highest_active = 0;
-                }
-            }
-
-            element->~T();
-            this_id.generation++;
-            if (this_id.generation == 0)
-                this_id.generation = 1;
-
-#ifdef _DEBUG
-            memset(element, 0xFF, sizeof(T));
-#endif
-
-            element->data_id = TID(first_inactive, this_id.generation);
-            first_inactive = id.index;
-            return true;
-        }
-        return false;
-    }
-
-    T* Iterate() const
-    {
-        return nullptr;
-        //if (highest_active == (u16)(-1))
-        //    return nullptr;
-        //for (u16 i = 0; i <= highest_active; i++)
-        //{
-        //    if (IsValid(i))
-        //        return &data[i];
-        //}
-        //return nullptr;
-    }
-
-
-    bool IsValid(u16 index) const
-    {
-        return GetData()[index].data_id.index == index;
-    }
-
-    bool NextValidElement(const T** element) const
-    {
-        u16 start = 0;
-        if (!element || !*element)
-            start = 0;
-        else
-            start = (*element)->data_id.index + 1;
-        if (highest_active == u16(-1))
-            return false;
-        for (u16 i = start; i <= highest_active; i++)
-        {
-            if (IsValid(i))
-            {
-                *element = &GetData()[i];
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool NextValidElement(T** element)
-    {
-        u16 start = 0;
-        if (!element || !*element)
-            start = 0;
-        else
-            start = (*element)->data_id.index + 1;
-        if (highest_active == u16(-1))
-            return false;
-        for (u16 i = start; i <= highest_active; i++)
-        {
-            if (IsValid(i))
-            {
-                *element = &GetData()[i];
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool PreviousValidElement(T** element)
-    {
-        if (element && *element)
-        {
-            for (u16 i = (*element)->data_id.index - 1; i != (u16)-1; i--)
-            {
-                if (IsValid(i))
-                {
-                    *element = &GetData()[i];
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-            T* GetData()        { return reinterpret_cast<      T*>(storage); }
-    const   T* GetData() const  { return reinterpret_cast<const T*>(storage); }
-
-    const static u16 max_elements = _size < -2 ? -2 : _size;
-    const static u64 bytes = max_elements * sizeof(T);
-    alignas(T) u8 storage[bytes];
-    u16 first_inactive = -1;
-    u16 highest_active = -1;
-    static_assert(_size <= (u16)(-2));
+    ~StaticIdArray() { this->DestructAll(); }
 };
+
+#undef _IDARRAY_INLINE
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+//========================
+//      StaticArray
+//========================
 
 
 template <typename T, u64 count>
@@ -739,6 +748,19 @@ template <typename T>
     };
     return view;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

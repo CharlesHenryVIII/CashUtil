@@ -14,13 +14,12 @@
 static const char* s_op[FileMode_Count] = { "", "rb", "wb", "w+b", "a+" };
 
 struct File {
-    FileID data_id;
     SDL_IOStream* io;
     SDL_PathInfo info = {};
     std::string path;
     FileMode mode;
 };
-static StaticIdArray<File, FileID, 256> s_files;
+static StaticIdArray<File, 256> s_files;
 
 [[nodiscard]] FileID FileOpen(const char* path, FileMode mode)
 {
@@ -29,22 +28,28 @@ static StaticIdArray<File, FileID, 256> s_files;
     SDL_IOStream* io = SDL_IOFromFile(path, s_op[mode]);
     VALIDATE_VM(io, {}, LogLevel_Warning, "Failed to open file: %s", path);
 
-    File* f = s_files.CreateNew();
+    File* f = s_files.New();
+    if (!f)
+    {
+        SDL_CloseIO(io);
+        LOG(LogLevel_Error, "Too many open files (%u), could not open: %s", s_files.count, path);
+        return {};
+    }
     f->io = io;
     f->path = path;
     f->mode = mode;
-    return f->data_id;
+    return s_files.IdOf(f);
 }
 void FileClose(FileID id)
 {
-    File* f = s_files.TryGet(id);
+    File* f = s_files.Get(id);
     VALIDATE_M(f, LogLevel_Error, "Could not retrieve File from handle: %i:%i", id.index, id.generation);
     SDL_CloseIO(f->io);
-    s_files.Erase(f->data_id);
+    s_files.Erase(f);
 }
 bool FileRead(FileID id, std::vector<u8> out_data)
 {
-    File* f = s_files.TryGet(id);
+    File* f = s_files.Get(id);
     VALIDATE_VM(f, false, LogLevel_Error, "Could not retrieve File from handle: %i:%i", id.index, id.generation);
     const i64 size = SDL_GetIOSize(f->io);
     VALIDATE_VM(size > 0, false, LogLevel_Warning, "Failed to get file size: %s : %s", f->path.c_str(), SDL_GetError());
@@ -54,7 +59,7 @@ bool FileRead(FileID id, std::vector<u8> out_data)
 }
 size_t FileWrite(FileID id, const void* data, const size_t bytes)
 {
-    File* f = s_files.TryGet(id);
+    File* f = s_files.Get(id);
     VALIDATE_VM(f, 0, LogLevel_Error, "Could not retrieve File from handle: %i:%i", id.index, id.generation);
     VALIDATE_VM(data, 0, LogLevel_Error, "Invalid data passed to FileWrite(): %s", f->path.c_str());
     VALIDATE_VM(bytes, 0, LogLevel_Error, "Invalid bytes passed to FileWrite(): %i : %s", bytes, f->path.c_str());
@@ -68,7 +73,7 @@ size_t FileWrite(FileID id, const void* data, const size_t bytes)
 }
 [[nodiscard]] u64 FileGetTime(FileID id)
 {
-    File* f = s_files.TryGet(id);
+    File* f = s_files.Get(id);
     VALIDATE_VM(f, 0, LogLevel_Error, "Could not retrieve File from handle: %i:%i", id.index, id.generation);
     SDL_GetPathInfo(f->path.c_str(), &f->info);
     FAIL; // what even is this time.  "Time since epoch"
@@ -76,7 +81,7 @@ size_t FileWrite(FileID id, const void* data, const size_t bytes)
 }
 bool FileDelete(FileID id)
 {
-    File* f = s_files.TryGet(id);
+    File* f = s_files.Get(id);
     VALIDATE_VM(f, false, LogLevel_Error, "Could not retrieve File from handle: %i:%i", id.index, id.generation);
     return FileDelete(f->path.c_str());
 }

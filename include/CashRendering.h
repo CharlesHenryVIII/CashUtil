@@ -68,7 +68,8 @@ void CashImguiDestroy();
 //     Vertex Data
 //========================
 
-DATAID_TYPE(VertexID)
+struct VertexData;
+typedef DataID<VertexData> VertexID;
 
 enum VertexFormat : u32 {
     VertexFormat_Invalid,
@@ -202,7 +203,8 @@ enum TextureUpdateType : u32 {
 };
 ENUMOPS(TextureUpdateType);
 
-DATAID_TYPE(TextureID)
+struct GfxTexture;
+typedef DataID<GfxTexture> TextureID;
 struct TextureParams {
     InlineString<64> name;
     Vec3I size; // .x = width, .y = height, .z = "Depth" for 3D texture / "Slices" for Array / 6 Slices for cubemap
@@ -268,7 +270,8 @@ enum GpuCompareFunc : u32 {
 };
 ENUMOPS(GpuCompareFunc);
 
-DATAID_TYPE(SamplerID)
+struct GfxSampler;
+typedef DataID<GfxSampler> SamplerID;
 struct SamplerParams {
     InlineString<64> name;
     SamplerFilter min_filter = SamplerFilter_Linear;
@@ -329,7 +332,8 @@ enum GpuBufferFlag : u32 {
 };
 ENUMOPS(GpuBufferFlag);
 
-DATAID_TYPE(GpuBufferID)
+struct GfxGpuBuffer;
+typedef DataID<GfxGpuBuffer> GpuBufferID;
 struct GpuBufferParams
 {
     //std::string name;
@@ -472,7 +476,8 @@ struct ShaderTexture {
     const char* name; //This must match OpenGL and WebGL shader name
 };
 
-DATAID_TYPE(ShaderID);
+struct GfxShader;
+typedef DataID<GfxShader> ShaderID;
 struct ShaderParams
 {
     InlineString<64> name;
@@ -639,7 +644,8 @@ struct StencilState {
     u8 ref_value    = 0;
 };
 
-DATAID_TYPE(PipelineID)
+struct GfxPipeline;
+typedef DataID<GfxPipeline> PipelineID;
 struct PipelineParams {
     InlineString<64> name;
     ShaderID shader;
@@ -680,7 +686,8 @@ void DeletePipeline(PipelineID& id);
 //       Draw Call
 //========================
 
-DATAID_TYPE(UniformID);
+struct UniformData;
+typedef DataID<UniformData> UniformID;
 
 //Max size is MAX_UNIFORM_BYTES
 UniformID CreateUniform();
@@ -725,7 +732,6 @@ struct Bindings {
     StaticArray<SamplerID, MAX_SHADER_SAMPLERS> samplers = {};
 };
 
-DATAID_TYPE(DrawID);
 struct DrawCallParams {
     PipelineID pipeline;
     Bindings bindings = {};
@@ -745,8 +751,6 @@ struct DrawCallParams {
     //sg_view resolves[SG_MAX_COLOR_ATTACHMENTS];
 };
 struct DrawCall {
-    DrawID data_id;
-    //std::string name;
     InlineString<64> name;
     DrawCallParams params;
 //struct CashDrawCall
@@ -798,7 +802,8 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params);
 #define FONT_CHAR_FINAL_INDEX 1586
 #define FONT_CHAR_COUNT (FONT_CHAR_FINAL_INDEX - FONT_CHAR_START) //codepoints [FONT_CHAR_START, FONT_CHAR_FINAL_INDEX)
 
-DATAID_TYPE(FontID);
+struct CashFont;
+typedef DataID<CashFont> FontID;
 struct FontInfo {
     Vec2I size = {};
     i32 ascender = 0;       //pixels above the baseline (positive)

@@ -26,7 +26,8 @@ enum FileMode {
 };
 ENUMOPS(FileMode);
 
-DATAID_TYPE(FileID);
+struct File;
+typedef DataID<File> FileID;
 [[nodiscard]]   FileID  FileOpen(const char* filename, FileMode mode);
                 void    FileClose(FileID ID);
 //
