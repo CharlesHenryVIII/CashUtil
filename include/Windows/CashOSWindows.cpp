@@ -388,9 +388,14 @@ static struct RenderState {
     void ReportDX11References()
     {
         DebugPrint("-------------------\n");
-        ID3D11Debug* debug_interface;
-        s_rs.device->QueryInterface(__uuidof(ID3D11Debug), (void**)&debug_interface);
+        ID3D11Debug* debug_interface = nullptr;
+        if (!s_rs.device || FAILED(s_rs.device->QueryInterface(__uuidof(ID3D11Debug), (void**)&debug_interface)))
+        {
+            DebugPrint("The D3D11 debug layer is not active, can't list live objects\n");
+            return;
+        }
         HR(debug_interface->ReportLiveDeviceObjects(D3D11_RLDO_DETAIL));
+        debug_interface->Release();
     }
 #else
     void ReportDX11References() {};
@@ -442,10 +447,12 @@ void CreateRenderTargetView(ID3D11RenderTargetView** rtv,  DXGI_FORMAT format, I
     SafeRelease(r);
 }
 
-void CreateRenderTargets()
+//Returns false when something could not be created
+bool CreateRenderTargets()
 {
-    VERIFY(SUCCEEDED(s_rs.swap_chain->GetBuffer(0, IID_PPV_ARGS(&s_rs.rt_tex))) && s_rs.rt_tex);
-    VERIFY(SUCCEEDED(s_rs.device->CreateRenderTargetView(s_rs.rt_tex, NULL, &s_rs.rt_view)) && s_rs.rt_view);
+    HRESULT hr = s_rs.swap_chain->GetBuffer(0, IID_PPV_ARGS(&s_rs.rt_tex));
+    if (SUCCEEDED(hr))
+        hr = s_rs.device->CreateRenderTargetView(s_rs.rt_tex, NULL, &s_rs.rt_view);
 
     D3D11_TEXTURE2D_DESC tex_desc = {};
     tex_desc.Width = (UINT)s_rs.size.x;
@@ -460,7 +467,7 @@ void CreateRenderTargets()
     tex_desc.SampleDesc.Quality = (UINT)(s_rs.sample_count > 1 ? D3D11_STANDARD_MULTISAMPLE_PATTERN : 0);
 
     // MSAA render target and view
-    if (s_rs.sample_count > 1)
+    if (SUCCEEDED(hr) && s_rs.sample_count > 1)
     {
         if (s_rs.msaa_tex || s_rs.msaa_view)
         {
@@ -469,13 +476,14 @@ void CreateRenderTargets()
         }
         else
         {
-            VERIFY(SUCCEEDED(s_rs.device->CreateTexture2D(&tex_desc, NULL, &s_rs.msaa_tex)) && s_rs.msaa_tex);
-            VERIFY(SUCCEEDED(s_rs.device->CreateRenderTargetView((ID3D11Resource*)s_rs.msaa_tex, NULL, &s_rs.msaa_view)) && s_rs.msaa_view);
+            hr = s_rs.device->CreateTexture2D(&tex_desc, NULL, &s_rs.msaa_tex);
+            if (SUCCEEDED(hr))
+                hr = s_rs.device->CreateRenderTargetView(s_rs.msaa_tex, NULL, &s_rs.msaa_view);
         }
     }
 
     // depth-stencil render target and view
-    if (!s_rs.no_depth_buffer)
+    if (SUCCEEDED(hr) && !s_rs.no_depth_buffer)
     {
         if (s_rs.ds_tex || s_rs.ds_view)
         {
@@ -486,10 +494,15 @@ void CreateRenderTargets()
         {
             tex_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
             tex_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-            VERIFY(SUCCEEDED(s_rs.device->CreateTexture2D(&tex_desc, NULL, &s_rs.ds_tex)) && s_rs.ds_tex);
-            VERIFY(SUCCEEDED(s_rs.device->CreateDepthStencilView((ID3D11Resource*)s_rs.ds_tex, NULL, &s_rs.ds_view)) && s_rs.ds_view);
+            hr = s_rs.device->CreateTexture2D(&tex_desc, NULL, &s_rs.ds_tex);
+            if (SUCCEEDED(hr))
+                hr = s_rs.device->CreateDepthStencilView(s_rs.ds_tex, NULL, &s_rs.ds_view);
         }
     }
+
+    if (FAILED(hr))
+        LOG(LogLevel_Error, "Failed to create the backbuffer render targets: 0x%08X", (u32)hr);
+    return SUCCEEDED(hr);
 }
 
 void DestroyRenderTargets()
@@ -620,6 +633,13 @@ static void ConfigureDXGI()
     if (SUCCEEDED(s_rs.device->QueryInterface(IID_PPV_ARGS(&dxgi_device))))
         dxgi_device->SetMaximumFrameLatency(1);
     SafeRelease(dxgi_device);
+
+    //DXGI would handle Alt+Enter itself and switch to exclusive fullscreen without SDL knowing about it.
+    //Has to be the factory that made the swap chain
+    IDXGIFactory* factory = nullptr;
+    if (SUCCEEDED(s_rs.swap_chain->GetParent(IID_PPV_ARGS(&factory))))
+        factory->MakeWindowAssociation(s_rs.hwnd, DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER);
+    SafeRelease(factory);
 }
 
 bool OSRenderInit(const SysRenderInitDesc* desc)
@@ -636,12 +656,11 @@ bool OSRenderInit(const SysRenderInitDesc* desc)
     s_rs.hwnd = (HWND)SysGetWindowHandle(gfx.window);
     VALIDATE_V(s_rs.hwnd, false);
 
-    if (!CreateDeviceAndSwapChain(s_rs.swap_chain_desc))
+    if (!CreateDeviceAndSwapChain(s_rs.swap_chain_desc) || !CreateRenderTargets())
     {
         OSRenderDestroy();
         return false;
     }
-    CreateRenderTargets();
     ConfigureDXGI();
     GpuProfilerInit();
     return true;
@@ -658,43 +677,34 @@ void OSRenderDestroy()
         s_rs.device_context->Flush();
     }
     if (s_rs.swap_chain)
-        s_rs.swap_chain->SetFullscreenState(FALSE, NULL);   //DXGI doesn't allow releasing it in fullscreen (its own Alt+Enter)
+        s_rs.swap_chain->SetFullscreenState(FALSE, NULL);   //DXGI doesn't allow releasing it in exclusive fullscreen
     SafeRelease(s_rs.swap_chain);
     SafeRelease(s_rs.device_context);
-#ifdef _DEBUG
-    //Lists everything that was not released. The device itself is always in the list
-    ID3D11Debug* debug = nullptr;
-    if (s_rs.device && SUCCEEDED(s_rs.device->QueryInterface(IID_PPV_ARGS(&debug))))
-        debug->ReportLiveDeviceObjects(D3D11_RLDO_DETAIL);
-    SafeRelease(debug);
-#endif
+    ReportDX11References(); //everything that was not released. The device itself is always in the list
     SafeRelease(s_rs.device);
 }
 
 void OSRenderUpdate(const Vec2I size)
 {
-    if (s_rs.size == size || size.x * size.y == 0)
-        return;
-    if (!s_rs.swap_chain)
+    if (s_rs.size == size || size.x <= 0 || size.y <= 0 || !s_rs.swap_chain)
         return;
 
+    //ResizeBuffers() fails while anything still references the backbuffer
     DestroyRenderTargets();
-    s_rs.size = size;
-    s_rs.swap_chain_desc.BufferDesc.Width = size.x;
-    s_rs.swap_chain_desc.BufferDesc.Height = size.y;
-    //s_rs.swap_chain_desc.BufferDesc.RefreshRate.Numerator;
-    //s_rs.swap_chain_desc.SampleDesc.Count;
-    //s_rs.swap_chain_desc.SampleDesc.Quality;
+    s_rs.device_context->OMSetRenderTargets(0, NULL, NULL);
+    const HRESULT hr = s_rs.swap_chain->ResizeBuffers(0, (UINT)size.x, (UINT)size.y, DXGI_FORMAT_UNKNOWN, 0); //0 and UNKNOWN: keep what it has
+    if (SUCCEEDED(hr))
+    {
+        s_rs.size = size;
+        s_rs.swap_chain_desc.BufferDesc.Width = (UINT)size.x;
+        s_rs.swap_chain_desc.BufferDesc.Height = (UINT)size.y;
+    }
+    else
+        LOG(LogLevel_Error, "Failed to resize the swap chain to %ix%i: 0x%08X", size.x, size.y, (u32)hr);
 
-    VERIFY(SUCCEEDED(s_rs.swap_chain->ResizeBuffers(2, s_rs.size.x, s_rs.size.y, SWAP_CHAIN_FORMAT, 0)));
-
-    //ID3D11Texture2D* backbuffer;
-    //VERIFY(SUCCEEDED(s_rs.swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuffer))));
-    CreateRenderTargets();
-
-    //D3D11_TEXTURE2D_DESC backbuffer_desc = {};
-    //backbuffer->GetDesc(&backbuffer_desc);
-    //SafeRelease(backbuffer);
+    //After a failed resize this is the old backbuffer, which still works
+    if (!CreateRenderTargets())
+        g_running = false;  //nothing left to draw to
 }
 
 void OSRenderPresent()

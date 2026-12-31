@@ -3,6 +3,7 @@
 #include <type_traits>
 #include <string>
 #include <stdint.h>
+#include <string.h>
 
 #define _CSH_CONCAT(a, b) a ## b
 #define CSH_CONCAT(a, b) _CSH_CONCAT(a, b)

@@ -462,6 +462,7 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
 TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, ArrayView<u8> data[CASH_GFX_MAX_MIPS])
 {
     ZoneScoped;
+    VALIDATE_VM(tp.format != TextureFormat_UNKNOWN, {}, LogLevel_Error, "Texture '%s' has no format", name ? name : "");
     GfxTexture* tex = s_textures.New();
     VALIDATE_V(tex, {});
 
@@ -964,6 +965,7 @@ sg_sampler_type  GetSokolSamplerType(const sg_image_sample_type a, const bool is
 ShaderID CreateShader(const ShaderParams& params, const sg_shader_desc* shader_desc)
 {
     ZoneScoped;
+    VALIDATE_VM(shader_desc, {}, LogLevel_Error, "Shader '%s' was not compiled for this backend", params.name.data);
     GfxShader* s = s_shaders.New();
     VALIDATE_V(s, {});
     ShaderParams& p = s->params;
@@ -1373,8 +1375,31 @@ struct UniformData {
     u32 slot = 0;
     u32 size = 0;
     u8 data[MAX_UNIFORM_BYTES] = {};
+    DrawUniform copy = {};  //of the current value, made by the first draw call that uses it
+    u64 copy_frame = 0;     //s_uniform_frame when the copy was made, 0 = no copy
 };
 IdArray<UniformData> s_uniforms;
+static Arena s_uniform_copies;      //cleared after the draw calls were rendered
+static u64 s_uniform_frame = 1;     //counts up when s_uniform_copies is cleared
+
+//Draw calls keep this copy, so a later UpdateUniform() doesn't change them.
+//Draw calls that use the same value share one copy.
+static DrawUniform GetUniformCopy(UniformID id)
+{
+    UniformData* u = s_uniforms.Get(id);
+    VALIDATE_VM(u && u->size, {}, LogLevel_Error, "Invalid or empty uniform: %u:%u", id.index, id.generation);
+    if (u->copy_frame != s_uniform_frame)
+    {
+        if (!s_uniform_copies.data)
+            s_uniform_copies = ArenaAlloc(Mebibytes(64));
+        void* data = ArenaPush(&s_uniform_copies, u->size);
+        VALIDATE_V(data, {});
+        memcpy(data, u->data, u->size);
+        u->copy = { u->slot, u->size, data };
+        u->copy_frame = s_uniform_frame;
+    }
+    return u->copy;
+}
 
 bool _UpdateUniform(UniformData* u, ArrayView<u8> data_array, const u32 slot)
 {
@@ -1385,6 +1410,7 @@ bool _UpdateUniform(UniformData* u, ArrayView<u8> data_array, const u32 slot)
     memmove(u->data, data_array.data, data_array.Bytes());
     u->size = (u32)data_array.Bytes();
     u->slot = slot;
+    u->copy_frame = 0;  //the next draw call makes a new copy
     return true;
 }
 
@@ -1449,6 +1475,7 @@ static struct Render2DData {
     Arena vertices;                     //Vertex_PTC, cleared every frame after upload
     GpuBufferID vertex_buffer = {};
     PipelineID pipeline = {};
+    PipelineID font_pipeline = {};      //used for R8 textures, which are font atlases
     UniformID uniform = {};
     //Texture of the most recent 2D draw and a uv inside it that samples solid white.
     //Shapes reuse it so a run of text + shapes stays a single draw call.
@@ -1540,6 +1567,10 @@ void FontInit()
         params.name = "2D Pipeline";
 
         s_2d.pipeline = CreatePipeline(params);
+
+        params.name = "Font Pipeline";
+        params.shader = gfx.font_shader;
+        s_2d.font_pipeline = CreatePipeline(params);
     }
     {
         GpuBufferParams params = {
@@ -1588,8 +1619,11 @@ static void Submit2D(const char* name, u32 first, TextureID texture, const Simpl
     if (end <= first)
         return;
 
+    const GfxTexture* t = GetTexture(texture);
+    VALIDATE(t);
+
     DrawCallParams draw = {};
-    draw.pipeline = s_2d.pipeline;
+    draw.pipeline = t->params.format == TextureFormat_R8_UNORM ? s_2d.font_pipeline : s_2d.pipeline;
     draw.bindings.vertex_buffer = s_2d.vertex_buffer;
     draw.bindings.read_textures.Add(texture);
     draw.bindings.samplers.Add(gfx.common_sampler);
@@ -2225,7 +2259,7 @@ struct FontBuild {
     u32 last_char;
     Vec2 white_uv;
     Glyph glyphs[FONT_CHAR_COUNT];
-    ColorI* atlas;          //malloc, freed by FontBuildApply / FontBuildFree
+    u8* atlas;              //malloc, freed by FontBuildApply / FontBuildFree
     i32 atlas_size;
     //Workers must not log (the console is not thread safe): messages are logged by FontBuildLog on the main thread
     LogLevel log_level;
@@ -2443,8 +2477,8 @@ static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams
         atlas_size *= 2;
     }
 
-    const u64 atlas_bytes = (u64)atlas_size * (u64)atlas_size * sizeof(ColorI);
-    ColorI* atlas = (ColorI*)calloc(1, atlas_bytes);
+    const u64 atlas_bytes = (u64)atlas_size * (u64)atlas_size;
+    u8* atlas = (u8*)calloc(1, atlas_bytes);
     if (!atlas)
     {
         FontBuildSetLog(b, LogLevel_Error, "Failed to allocate font atlas for %s", name);
@@ -2460,23 +2494,13 @@ static void FontBuildRun(FontBuild* b, ArrayView<u8> font_data, const FontParams
         {
             for (i32 y = 0; y < FONT_WHITE_BLOCK; y++)
                 for (i32 x = 0; x < FONT_WHITE_BLOCK; x++)
-                {
-                    ColorI& dest = atlas[(r.y + y) * atlas_size + (r.x + x)];
-                    dest.r = dest.g = dest.b = dest.a = 255;
-                }
+                    atlas[(r.y + y) * atlas_size + (r.x + x)] = 255;
             b->white_uv = { (float)(r.x + FONT_WHITE_BLOCK / 2) * inv, (float)(r.y + FONT_WHITE_BLOCK / 2) * inv };
             continue;
         }
         const GlyphBitmap& bm = bitmaps[i];
         for (i32 y = 0; y < bm.height; y++)
-        {
-            for (i32 x = 0; x < bm.width; x++)
-            {
-                ColorI& dest = atlas[(r.y + y) * atlas_size + (r.x + x)];
-                dest.r = dest.g = dest.b = 255;
-                dest.a = bm.coverage[y * bm.width + x];
-            }
-        }
+            memcpy(&atlas[(r.y + y) * atlas_size + r.x], &bm.coverage[y * bm.width], bm.width);
         Glyph& g = b->glyphs[bm.codepoint - FONT_CHAR_START];
         g.uvs.left  = (float)r.x * inv;
         g.uvs.top   = (float)r.y * inv;
@@ -2509,12 +2533,12 @@ static void FontBuildApply(CashFont* f, FontBuild* b)
         .mip_count = 1,
 
         .dimension = TextureDimension_2D,
-        .format = TextureFormat_RGBA8_UNORM_SRGB,
+        .format = TextureFormat_R8_UNORM,   //only coverage, drawn with s_2d.font_pipeline
         .type = TextureType_Texture,
         .update = TextureUpdateType_Immutable,
     };
-    const u64 atlas_bytes = (u64)b->atlas_size * (u64)b->atlas_size * sizeof(ColorI);
-    f->texture = CreateTextureAndUpload(b->name, tp, CreateArrayView((u8*)b->atlas, atlas_bytes));
+    const u64 atlas_bytes = (u64)b->atlas_size * (u64)b->atlas_size;
+    f->texture = CreateTextureAndUpload(b->name, tp, CreateArrayView(b->atlas, atlas_bytes));
     f->ready = f->texture.IsValid();
     f->failed = !f->ready;
     FontBuildFree(b);
@@ -2823,25 +2847,26 @@ static bool SameScissor(const SimpleRect& a, const SimpleRect& b)
 }
 
 //Same pipeline, bindings and uniforms: nothing has to be set again between the two draws
-static bool SameState(const DrawCallParams& a, const DrawCallParams& b)
+static bool SameState(const DrawCall& a, const DrawCallParams& b, const DrawUniform* b_uniforms)
 {
-    if (a.pipeline != b.pipeline || a.uniforms.used != b.uniforms.used)
+    if (a.params.pipeline != b.pipeline || a.params.uniforms.used != b.uniforms.used)
         return false;
-    for (u64 i = 0; i < a.uniforms.used; i++)
-        if (a.uniforms[i] != b.uniforms[i])
+    for (u64 i = 0; i < b.uniforms.used; i++)
+        if (a.uniforms[i].data != b_uniforms[i].data) //the same value has the same copy
             return false;
-    return SameBindings(a.bindings, b.bindings);
+    return SameBindings(a.params.bindings, b.bindings);
 }
 
 //A draw call can be folded into the previous one when everything matches and its
 //vertices directly follow the previous range. 2D drawing relies on this for batching.
-static bool CanAppendDrawCall(const DrawCallParams& prev, const DrawCallParams& next)
+static bool CanAppendDrawCall(const DrawCall& last, const DrawCallParams& next, const DrawUniform* next_uniforms)
 {
+    const DrawCallParams& prev = last.params;
     if (prev.bindings.index_buffer.IsValid() || NeedsClear(next))
         return false;
     if (prev.vertex_index + prev.vertex_length != next.vertex_index)
         return false;
-    return SameScissor(prev.scissor, next.scissor) && SameTargets(prev, next) && SameState(prev, next);
+    return SameScissor(prev.scissor, next.scissor) && SameTargets(prev, next) && SameState(last, next, next_uniforms);
 }
 
 //No Tracy zone: called hundreds of times per frame, the "Sokol draws" plot has the number
@@ -2850,10 +2875,17 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params)
     if (!s_draws.data)
         s_draws = ArenaAlloc(Mebibytes(256));
 
+    DrawUniform uniforms[MAX_SHADER_UNIFORMS] = {};
+    for (u64 i = 0; i < params.uniforms.used; i++)
+    {
+        uniforms[i] = GetUniformCopy(params.uniforms[i]);
+        VALIDATE_V(uniforms[i].data, false);
+    }
+
     if (s_draw_count)
     {
         DrawCall& last = GetDrawCalls()[s_draw_count - 1];
-        if (CanAppendDrawCall(last.params, params))
+        if (CanAppendDrawCall(last, params, uniforms))
         {
             last.params.vertex_length += params.vertex_length;
             return true;
@@ -2866,25 +2898,7 @@ bool CreateDrawCall(const char* name, const DrawCallParams& params)
     s_draw_count++;
     draw->name.CopyReplaceFrom(name);
     draw->params = params;
-
-    //Copy uniforms to the draw call
-    static_assert(SG_MAX_UNIFORMBLOCK_BINDSLOTS >= MAX_SHADER_UNIFORMS);
-    draw->params.uniforms.used = 0;
-    for (i32 i = 0; i < params.uniforms.used; i++)
-    {
-        const UniformID id = params.uniforms[i];
-        if (!id.IsValid())
-        {
-            DebugPrint("Error: Trying to add invalid uniform");
-            FAIL;
-            continue;
-        }
-
-        draw->params.uniforms.Add(id);
-    }
-    ASSERT(params.uniforms.used == 1);
-    ASSERT(draw->params.uniforms.used == 1);
-
+    memcpy(draw->uniforms, uniforms, sizeof(uniforms));
     return true;
 }
 
@@ -2909,9 +2923,8 @@ void RenderDrawCalls()
     SysGetRenderSwapchain(&swapchain);
 
     //Consecutive draw calls with the same attachments share one render pass
-    bool pass_open = false;
-    DrawCallParams pass_params = {};
-    const DrawCallParams* applied = nullptr;    //draw call that set the current pipeline, bindings and uniforms
+    const DrawCallParams* pass_params = nullptr;    //first draw call of the open pass, null when no pass is open
+    const DrawCall* applied = nullptr;  //draw call that set the current pipeline, bindings and uniforms
     Vec2I pass_size = {};
     bool pass_scissored = false;
 
@@ -2931,9 +2944,9 @@ void RenderDrawCalls()
             continue;
         }
 
-        if (!pass_open || !SameTargets(pass_params, params) || NeedsClear(params))
+        if (!pass_params || !SameTargets(*pass_params, params) || NeedsClear(params))
         {
-            if (pass_open)
+            if (pass_params)
                 sg_end_pass();
 
             sg_pass pass = {};
@@ -2988,15 +3001,14 @@ void RenderDrawCalls()
 
             pass.label = draw->name.data;
             sg_begin_pass(&pass);
-            pass_open = true;
-            pass_params = params;
+            pass_params = &params;
             applied = nullptr;  //a new pass starts without any state
             pass_scissored = false;
         }
 
-        if (!applied || !SameState(*applied, params))
+        if (!applied || !SameState(*applied, params, draw->uniforms))
         {
-            applied = &params;
+            applied = draw;
             sg_apply_pipeline(pipe->pipeline);
             sg_bindings sb = {};
             sb.vertex_buffers[0] = vert->buffer;
@@ -3033,24 +3045,11 @@ void RenderDrawCalls()
 
             //Constant Buffer / Uniforms
             static_assert(SG_MAX_UNIFORMBLOCK_BINDSLOTS >= MAX_SHADER_UNIFORMS);
-            for (i32 i = 0; i < params.uniforms.used; i++)
+            for (u64 i = 0; i < params.uniforms.used; i++)
             {
-                const UniformID id = params.uniforms[i];
-                UniformData* u = s_uniforms.Get(id);
-                if (!u)
-                {
-                    DebugPrint("Error: Failed to get uniform index: %i gen: %i", id.index, id.generation);
-                    FAIL;
-                    continue;
-                }
-                if (u->slot < 0 || u->slot >= MAX_SHADER_UNIFORMS)
-                {
-                    DebugPrint("Error: Invalid slot: %i", u->slot);
-                    FAIL;
-                    continue;
-                }
-                const sg_range range = { .ptr = u->data, .size = u->size };
-                sg_apply_uniforms(u->slot, &range);
+                const DrawUniform& u = draw->uniforms[i];
+                const sg_range range = { .ptr = u.data, .size = u.size };
+                sg_apply_uniforms((i32)u.slot, &range);
             }
         }
 
@@ -3080,7 +3079,7 @@ void RenderDrawCalls()
         ASSERT(!params.bindings.index_buffer.IsValid());//not implemented yet
         sg_draw(params.vertex_index, params.vertex_length, 1);
     }
-    if (pass_open)
+    if (pass_params)
         sg_end_pass();
 
     //Not inside the loop: applied points at an earlier draw call
@@ -3089,6 +3088,8 @@ void RenderDrawCalls()
 
     ArenaClear(&s_draws);
     s_draw_count = 0;
+    ArenaClear(&s_uniform_copies);
+    s_uniform_frame++;
 }
 
 //========================
@@ -3326,16 +3327,16 @@ bool RenderInitSokol()
     sys_desc.no_depth_buffer = true;
 
 #ifdef WIN32
-    gfx.backend = sys_desc.backend = CashRenderBackend_D3D11;
+    gfx.backend = CashRenderBackend_D3D11;
 #elif defined(LINUX)
-    sys_desc.backend = CashRenderBackend_Vulkan;
+    gfx.backend = CashRenderBackend_Vulkan;
 #elif defined(MACOS)
-    sys_desc.backend = CashRenderBackend_Metal_Macos;
+    gfx.backend = CashRenderBackend_Metal_Macos;
 #else
-    sys_desc.backend = CashRenderBackend_Glcore;
 #error what is this OS supposed to support?
 #endif
 
+    sys_desc.backend = gfx.backend;
     if (!SysRenderInit(&sys_desc))
         return false;   //without a device sg_setup() would crash
 
@@ -3545,6 +3546,15 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
         };
         gfx.blit2d_shader = CreateShader(params, desc);
     }
+    {
+        const sg_shader_desc* desc = Font2D_shader_desc(ToSokol(gfx.backend));
+        const ShaderParams params = {
+            .name = "Font Shader",
+            .vertex_layout = gfx.vertex_2d_layout,
+        };
+        gfx.font_shader = CreateShader(params, desc);
+    }
+    VALIDATE_V(gfx.blit2d_shader.IsValid() && gfx.font_shader.IsValid(), false);
 
     gfx.blend_normal = {
         .enabled = true,
@@ -3604,7 +3614,7 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
             .sample_count = 1,
             .label = "Resolve Backbuffer Pipeline",
         };
-        desc.depth.compare = SG_COMPAREFUNC_ALWAYS,//ignore depth
+        desc.depth.compare = SG_COMPAREFUNC_ALWAYS; //ignore depth
         desc.colors[0].pixel_format = swapchain.color_format;
         desc.colors[0].write_mask   = SG_COLORMASK_RGBA;
         desc.colors[0].blend        = ToSokol(gfx.blend_normal);
@@ -3829,9 +3839,8 @@ void CashRender()
         SysGpuZone gpu_zone("Resolve (waits for vsync)");    //first use of the backbuffer: blocks until it is free
         sg_pass pass = {};
 
-        pass.action.colors[0].load_action = SG_LOADACTION_CLEAR;
+        pass.action.colors[0].load_action = SG_LOADACTION_DONTCARE; //the triangle covers every pixel
         pass.action.colors[0].store_action = SG_STOREACTION_STORE;
-        pass.action.colors[0].clear_value = ToSokol(background_color);
 
         //pass.attachments.colors[0] = AsGfx(gfx.hdr_target)->view;
         pass.swapchain = swapchain;

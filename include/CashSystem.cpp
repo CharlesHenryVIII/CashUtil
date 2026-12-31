@@ -7,6 +7,7 @@
 #include "CashConsole.h"
 
 //#include <array>
+#include <format>
 
 #include "ImGui/backends/imgui_impl_sdl3.h"
 #include "ImGui/backends/imgui_impl_sdlrenderer3.h"
@@ -900,10 +901,36 @@ bool SysInputUpdate(float dt, SDL_Event* event)
     //    return InputPriority_Imgui;
 }
 
+//Alt+Enter toggles borderless fullscreen.
+//Returns true for every event of that Enter press (down, repeats and up), so no input handler gets to see it
+static bool CaptureAltEnter(const SDL_KeyboardEvent& key)
+{
+    static bool s_captured = false;
+    if (key.key != SDLK_RETURN && key.key != SDLK_KP_ENTER)
+        return false;
+
+    if (key.down && !key.repeat)
+    {
+        s_captured = (key.mod & SDL_KMOD_ALT) != 0;
+        if (s_captured)
+        {
+            const bool fullscreen = (SDL_GetWindowFlags(gfx.window) & SDL_WINDOW_FULLSCREEN) != 0;
+            if (!SDL_SetWindowFullscreen(gfx.window, !fullscreen))
+                LOG(LogLevel_Error, "Failed to change fullscreen: %s", SDL_GetError());
+        }
+    }
+    const bool captured = s_captured;
+    if (!key.down)
+        s_captured = false;
+    return captured;
+}
+
 bool SysProcessEvents(float dt, SDL_Event* event)
 {
     ZoneScopedN("Poll Events");
 
+    if ((event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) && CaptureAltEnter(event->key))
+        return true;
     if (SysInputUpdate(dt, event))
         return true;
 

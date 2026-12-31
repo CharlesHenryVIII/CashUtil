@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include "CashMath.h"
 #include "CashDebug.h"
 #include "CashLog.h"

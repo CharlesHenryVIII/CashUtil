@@ -6,6 +6,7 @@
 #include "CashThreading.h"
 
 #include "SDL3/SDL.h"
+#include <float.h>
 
 #define CASH_GFX_MAX_MIPS 16
 #define MAX_SHADER_UNIFORMS 8
@@ -214,7 +215,7 @@ struct TextureParams {
     u32 mip_levels = 1;
 
     TextureDimension dimension = TextureDimension_2D;
-    TextureFormat format = TextureFormat_RGBA8_UINT;
+    TextureFormat format = TextureFormat_RGBA8_UNORM;
     TextureType type = TextureType_Texture;
     TextureUpdateType update = TextureUpdateType_Dynamic;
 };
@@ -284,7 +285,7 @@ struct SamplerParams {
     float min_lod = 0.0f;
     float max_lod = FLT_MAX;
     SamplerBorderColor border_color = SamplerBorderColor_TransparentBlack;
-    GpuCompareFunc compare_func = GpuCompareFunc_Always;
+    GpuCompareFunc compare_func = GpuCompareFunc_Never; //anything else makes it a comparison sampler (shadow maps)
     uint32_t max_anisotropy = 1; //must be between 1 and 16
 };
 
@@ -733,6 +734,13 @@ struct Bindings {
     StaticArray<SamplerID, MAX_SHADER_SAMPLERS> samplers = {};
 };
 
+//Value of a uniform, kept until the frame is rendered
+struct DrawUniform {
+    u32 slot = 0;
+    u32 size = 0;
+    const void* data = nullptr;
+};
+
 struct DrawCallParams {
     PipelineID pipeline;
     Bindings bindings = {};
@@ -754,6 +762,7 @@ struct DrawCallParams {
 struct DrawCall {
     InlineString<64> name;
     DrawCallParams params;
+    DrawUniform uniforms[MAX_SHADER_UNIFORMS] = {}; //the values of params.uniforms when the draw call was created
 //struct CashDrawCall
 //{
 //    RenderType renderType;
@@ -849,8 +858,8 @@ float DrawStringTopLeftLinear(Vec2 top_left, Color color, FontID font, const Sim
 [[nodiscard]] u64 FontGetIndexAtXLinear(FontID id, ArrayView<const char> text, float size_px, float x);
         [[nodiscard]] const FontInfo& GetFontInfo(FontID id);
         [[nodiscard]] i32 CalcFontWidth(FontID id, u64 count, const char* s);
-inline  [[nodiscard]] i32 CalcFontWidth(FontID id, const char* s)         { return CalcFontWidth(id, strlen(s), s); }
-inline  [[nodiscard]] i32 CalcFontWidth(FontID id, const std::string& s)  { return CalcFontWidth(id, s.size(), s.c_str()); }
+[[nodiscard]] inline i32 CalcFontWidth(FontID id, const char* s)         { return CalcFontWidth(id, strlen(s), s); }
+[[nodiscard]] inline i32 CalcFontWidth(FontID id, const std::string& s)  { return CalcFontWidth(id, s.size(), s.c_str()); }
 [[nodiscard]] const char* FontGetCharacterAt(FontID id, const char* s, float pixel_loc);
 //Byte index of the character boundary closest to x pixels (caret placement / hit testing)
 [[nodiscard]] u64 FontGetIndexAtX(FontID id, ArrayView<const char> text, float x);
@@ -917,6 +926,7 @@ struct Renderer
     Vec2I window_size;
     CashRenderBackend backend;
 
+    ShaderID font_shader = {};
     ShaderID blit2d_shader = {};
     BlendState blend_normal = {};
     BlendState blend_no_color_write = {};
