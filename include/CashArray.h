@@ -538,12 +538,13 @@ struct StaticArray
     inline void Insert(const T& item, u64 index)
     {
         VALIDATE(index < used); //Log("StaticArray", LogLevel_Error, "Tried to Insert() beyond used space: %i of %i", index, used);
-        used++;
-        for (u64 i = used; i >= index && i != invalid_index; i--)
+        VALIDATE_M(used < count, LogLevel_Warning, "Trying to insert past size of static array: %i elements", count);
+        for (u64 i = used; i > index; i--)
         {
             data[i] = data[i - 1];
         }
         data[index] = item;
+        used++;
     }
 
     inline void Clear()

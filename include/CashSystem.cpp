@@ -781,25 +781,15 @@ void AddInputHandler(InputHandler* input)
     const u64 index = s_inputs.GetIndexOf(input);
     VALIDATE_M(index == s_inputs.invalid_index, LogLevel_Error, "Warning: Was it intentional to add a duplicate input handler? %i", index);
 
-    if (s_inputs.used == 0)
-    {
-        s_inputs.Add(input);
-        return;
-    }
+    //Highest priority first. With the same priority, the newest goes first
+    u64 i = 0;
+    while (i < s_inputs.used && s_inputs[i]->Priority() > input->Priority())
+        i++;
 
-    for (u64 i = 0; i < s_inputs.used; i++)
-    {
-        if (!s_inputs[i])
-        {
-            FAIL;
-            continue;
-        }
-        if (s_inputs[i]->Priority() <= input->Priority())
-        {
-            s_inputs.Insert(input, i);
-            break;
-        }
-    }
+    if (i < s_inputs.used)
+        s_inputs.Insert(input, i);
+    else
+        s_inputs.Add(input);
 }
 void RemoveInputHandler(InputHandler* input)
 {
