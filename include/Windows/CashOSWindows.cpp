@@ -571,74 +571,103 @@ void UpdateSwapchain(const Vec2I& size)
 {
 }
 
+static bool CreateDeviceAndSwapChain(DXGI_SWAP_CHAIN_DESC& desc)
+{
+    desc = {};
+    desc.BufferDesc.Width  = (UINT)s_rs.size.x;
+    desc.BufferDesc.Height = (UINT)s_rs.size.y;
+    desc.BufferDesc.Format = SWAP_CHAIN_FORMAT;
+    desc.SampleDesc.Count  = 1;
+    desc.BufferUsage       = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount       = 2;
+    desc.OutputWindow      = s_rs.hwnd;
+    desc.Windowed          = TRUE;
+    desc.SwapEffect        = DXGI_SWAP_EFFECT_FLIP_DISCARD; //needs Windows 10
+
+    //Tried in this order
+    struct Attempt {
+        const char* name;
+        D3D_DRIVER_TYPE driver;
+        UINT flags;
+    };
+    const Attempt attempts[] = {
+#ifdef _DEBUG
+        { "hardware, debug layer",  D3D_DRIVER_TYPE_HARDWARE,   D3D11_CREATE_DEVICE_DEBUG },    //fails without the "Graphics Tools" feature of Windows
+#endif
+        { "hardware",               D3D_DRIVER_TYPE_HARDWARE,   0 },
+        { "WARP (CPU)",             D3D_DRIVER_TYPE_WARP,       0 },                            //virtual machines, broken drivers
+    };
+    const D3D_FEATURE_LEVEL feature_level = D3D_FEATURE_LEVEL_11_0; //the shaders are vs_5_0 and ps_5_0
+
+    for (const Attempt& a : attempts)
+    {
+        const HRESULT hr = D3D11CreateDeviceAndSwapChain(NULL, a.driver, NULL, D3D11_CREATE_DEVICE_SINGLETHREADED | a.flags,
+            &feature_level, 1, D3D11_SDK_VERSION, &desc, &s_rs.swap_chain, &s_rs.device, NULL, &s_rs.device_context);
+        if (SUCCEEDED(hr))
+        {
+            LOG(LogLevel_Info, "Created D3D11 device: %s", a.name);
+            return true;
+        }
+        LOG(LogLevel_Warning, "Failed to create D3D11 device (%s): 0x%08X", a.name, (u32)hr);
+    }
+    return false;
+}
+
+static void ConfigureDXGI()
+{
+    //Frames the CPU can be ahead of the screen. The default of 3 is up to 3 frames of input lag
+    IDXGIDevice1* dxgi_device = nullptr;
+    if (SUCCEEDED(s_rs.device->QueryInterface(IID_PPV_ARGS(&dxgi_device))))
+        dxgi_device->SetMaximumFrameLatency(1);
+    SafeRelease(dxgi_device);
+}
+
 bool OSRenderInit(const SysRenderInitDesc* desc)
 {
     ZoneScoped;
-    VALIDATE_V(desc,            false);
-    VALIDATE_V(desc->size.x > 0, false);
-    VALIDATE_V(desc->size.y > 0, false);
+    VALIDATE_V(desc, false);
+    VALIDATE_V(desc->size.x > 0 && desc->size.y > 0, false);
     VALIDATE_V(desc->backend == CashRenderBackend_D3D11, false);
 
+    s_rs = {};
     s_rs.size = desc->size;
     s_rs.sample_count = (desc->sample_count == 0) ? 1 : desc->sample_count;
     s_rs.no_depth_buffer = desc->no_depth_buffer;
     s_rs.hwnd = (HWND)SysGetWindowHandle(gfx.window);
+    VALIDATE_V(s_rs.hwnd, false);
 
-    // create device and swap chain
-    s_rs.swap_chain_desc = {};
-    s_rs.swap_chain_desc.BufferDesc.Width  = (UINT)s_rs.size.x;
-    s_rs.swap_chain_desc.BufferDesc.Height = (UINT)s_rs.size.y;
-    s_rs.swap_chain_desc.BufferDesc.Format = SWAP_CHAIN_FORMAT;
-    //s_rs.swap_chain_desc.BufferDesc.RefreshRate.Numerator = ;
-    //s_rs.swap_chain_desc.BufferDesc.RefreshRate.Denominator = 1;
-    s_rs.swap_chain_desc.OutputWindow = s_rs.hwnd;
-    s_rs.swap_chain_desc.Windowed = true;
-    s_rs.swap_chain_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    s_rs.swap_chain_desc.BufferCount = 2;
-    s_rs.swap_chain_desc.SampleDesc.Count = (UINT)1;
-    s_rs.swap_chain_desc.SampleDesc.Quality = (UINT)0;
-    s_rs.swap_chain_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-
-    UINT create_flags = D3D11_CREATE_DEVICE_SINGLETHREADED;
-    #ifdef _DEBUG
-        create_flags |= D3D11_CREATE_DEVICE_DEBUG;
-    #endif
-    D3D_FEATURE_LEVEL feature_level;
-    // NOTE: on some Win10 configs (like my gaming PC), device creation
-    // with the debug flag fails
-    HRESULT hr;
-    for (int i = 0; i < 2; i++) {
-        hr = D3D11CreateDeviceAndSwapChain(
-            NULL,                       // pAdapter (use default)
-            D3D_DRIVER_TYPE_HARDWARE,   // DriverType
-            NULL,                       // Software
-            create_flags,               // Flags
-            NULL,                       // pFeatureLevels
-            0,                          // FeatureLevels
-            D3D11_SDK_VERSION,          // SDKVersion
-            &s_rs.swap_chain_desc,     // pSwapChainDesc
-            &s_rs.swap_chain,          // ppSwapChain
-            &s_rs.device,              // ppDevice
-            &feature_level,             // pFeatureLevel
-            &s_rs.device_context);     // ppImmediateContext
-        if (SUCCEEDED(hr)) {
-            break;
-        } else {
-            create_flags &= ~D3D11_CREATE_DEVICE_DEBUG;
-        }
+    if (!CreateDeviceAndSwapChain(s_rs.swap_chain_desc))
+    {
+        OSRenderDestroy();
+        return false;
     }
-    VALIDATE_V(SUCCEEDED(hr) && s_rs.swap_chain && s_rs.device && s_rs.device_context, false);
-
     CreateRenderTargets();
+    ConfigureDXGI();
     GpuProfilerInit();
     return true;
 }
+
 void OSRenderDestroy()
 {
     GpuProfilerDestroy();
     DestroyRenderTargets();
+    if (s_rs.device_context)
+    {
+        //D3D11 destroys objects late, a flip model swap chain has to be gone before its window can get a new one
+        s_rs.device_context->ClearState();
+        s_rs.device_context->Flush();
+    }
+    if (s_rs.swap_chain)
+        s_rs.swap_chain->SetFullscreenState(FALSE, NULL);   //DXGI doesn't allow releasing it in fullscreen (its own Alt+Enter)
     SafeRelease(s_rs.swap_chain);
     SafeRelease(s_rs.device_context);
+#ifdef _DEBUG
+    //Lists everything that was not released. The device itself is always in the list
+    ID3D11Debug* debug = nullptr;
+    if (s_rs.device && SUCCEEDED(s_rs.device->QueryInterface(IID_PPV_ARGS(&debug))))
+        debug->ReportLiveDeviceObjects(D3D11_RLDO_DETAIL);
+    SafeRelease(debug);
+#endif
     SafeRelease(s_rs.device);
 }
 
@@ -670,7 +699,18 @@ void OSRenderUpdate(const Vec2I size)
 
 void OSRenderPresent()
 {
-    s_rs.swap_chain->Present(1, 0);
+    const HRESULT hr = s_rs.swap_chain->Present(1, 0);
+    if (FAILED(hr))
+    {
+        //Driver update, GPU crash or GPU unplugged: every D3D object is dead
+        const HRESULT reason = s_rs.device->GetDeviceRemovedReason();
+        LOG(LogLevel_Error, "Present failed: 0x%08X, device removed reason: 0x%08X", (u32)hr, (u32)reason);
+        if (FAILED(reason))
+            g_running = false;
+    }
+    //Don't rely on vsync to limit the main loop while nothing is visible
+    if (IsIconic(s_rs.hwnd))
+        Sleep(16);
     GpuProfilerCollect();
 }
 

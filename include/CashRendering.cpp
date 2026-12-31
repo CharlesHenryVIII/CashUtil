@@ -121,18 +121,22 @@ void SgLogFunc(
         log_level_e = LogLevel_Info;
         break;
     default:
-        log_level_s = ArenaPush(&g_arena, "UNKNOWN LOG LEVEL (%s)", log_level);
+        log_level_s = "UNKNOWN LOG LEVEL";
         log_level_e = LogLevel_Error;
-        FAIL; break;
+        break;
     }
 
-    const char* log = ArenaPush(&g_arena, "%s %s(%i) SG_LOGITEM_%i: %s",
+    LOG(log_level_e, "%s %s(%u) SG_LOGITEM_%u: %s",
         log_level_s,
         filename_or_null ? filename_or_null : "Unknown File",
         line_nr,
         log_item_id,
         message_or_null ? message_or_null : "(No Message)");
-    LOG(log_level_e, log);
+    if (log_level == 0)
+    {
+        FAIL;
+        abort(); //sokol can't continue after a panic
+    }
 }
 
 
@@ -189,11 +193,11 @@ static const char* s_vertex_semantic_strings[VertexSemantic_Count] = {
     "BINORMAL",
     "BLENDINDICES",
     "BLENDWEIGHT",
-    "COLOR, ",
+    "COLOR",
     "NORMAL",
     "POSITION",
     "POSITIONT",
-    "PSIZE,  ",
+    "PSIZE",
     "TANGENT",
     "TEXCOORD",
 };
@@ -210,7 +214,7 @@ sg_vertex_step ToSokol(const VertexStep a)
 
 VertexID CreateVertexLayout(ArrayView<VertexParams> vertex_layout)
 {
-    VALIDATE_V(vertex_layout.count < SG_MAX_VERTEX_ATTRIBUTES, VertexID());
+    VALIDATE_V(vertex_layout.count <= SG_MAX_VERTEX_ATTRIBUTES, VertexID());
     VALIDATE_V(vertex_layout.count, VertexID());
 
     VertexData* _d = s_gfx.vertex_layouts.New();
@@ -221,7 +225,7 @@ VertexID CreateVertexLayout(ArrayView<VertexParams> vertex_layout)
     {
         const VertexParams& p = vertex_layout[i];
         sg_vertex_attr_state&           s = d.state.attrs[p.vertex_index];
-        sg_vertex_buffer_layout_state&  b = d.state.buffers[p.vertex_index];
+        sg_vertex_buffer_layout_state&  b = d.state.buffers[p.buffer_index];
         sg_shader_vertex_attr&          a = d.attr[p.vertex_index];
 
         ++d.count;
@@ -338,6 +342,7 @@ constexpr sg_pixel_format ToSokol(const TextureFormat f)
         case TextureFormat_RGBA32_FLOAT:        return SG_PIXELFORMAT_RGBA32F;
         case TextureFormat_RGBA32_UINT:         return SG_PIXELFORMAT_RGBA32UI;
         case TextureFormat_RG32_FLOAT:          return SG_PIXELFORMAT_RG32F;
+        case TextureFormat_RGBA16_FLOAT:        return SG_PIXELFORMAT_RGBA16F;
         case TextureFormat_RGBA16_UINT:         return SG_PIXELFORMAT_RGBA16UI;
         case TextureFormat_RG11B10_FLOAT:       return SG_PIXELFORMAT_RG11B10F;
         case TextureFormat_R32_FLOAT:           return SG_PIXELFORMAT_R32F;
@@ -365,6 +370,9 @@ bool DeleteSokolTexture(GfxTexture* tex)
         sg_destroy_view(tex->read_view);
     if (tex->write_view.id != SG_INVALID_ID)
         sg_destroy_view(tex->write_view);
+    tex->image = {};
+    tex->read_view = {};
+    tex->write_view = {};
     return true;
 }
 
@@ -433,14 +441,14 @@ void TextureResize(TextureID id, Vec3I new_size)
     GfxTexture* tex = GetTexture(id);
     VALIDATE_M(tex, LogLevel_Error, "Tried to resize invalid texture");
 
-    tex->image_desc.width = tex->params.size.x = new_size.x;
-    tex->image_desc.height = tex->params.size.y = new_size.y;
     if (tex->params.dimension == TextureDimension_2D)
-    {
-        ASSERT(new_size.z == 1 || new_size.z == 0);
-        tex->params.size.z = 1;
-    }
-    tex->image_desc.num_slices = tex->params.size.z;
+        new_size.z = 1;
+    VALIDATE_M(new_size.x > 0 && new_size.y > 0 && new_size.z > 0, LogLevel_Error, "Tried to resize texture %s to %ix%ix%i", tex->params.name.data, new_size.x, new_size.y, new_size.z);
+
+    tex->params.size = new_size;
+    tex->image_desc.width = new_size.x;
+    tex->image_desc.height = new_size.y;
+    tex->image_desc.num_slices = new_size.z;
     DeleteSokolTexture(tex);
     UpdateTextureInternal(tex);
 }
@@ -459,6 +467,8 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
 
     TextureParams& p = tex->params;
     p = tp;
+    if (name)
+        p.name = name;
     //const bool color_target = FlagIntersects(p.flags, TextureFlag_ColorTarget);
     //const bool depth_stencil = FlagIntersects(p.flags, TextureFlag_DepthStencil);
     //VALIDATE_V(color_target != depth_stencil, false);
@@ -499,11 +509,11 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
         p.size.z = 1;
     }
     tex->image_desc.num_slices = p.size.z;
-    tex->image_desc.num_mipmaps = 1;
+    tex->image_desc.num_mipmaps = Clamp<i32>(p.mip_count, 1, SG_MAX_MIPMAPS);
     tex->image_desc.pixel_format = ToSokol(p.format);
     tex->image_desc.sample_count = p.msaa_samples;
 
-    const i32 max_mips = Min<i32>(SG_MAX_MIPMAPS, p.mip_count);
+    const i32 max_mips = tex->image_desc.num_mipmaps;
     if (data)
     {
         for (i32 i = 0; i < max_mips; i++)
@@ -544,7 +554,14 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
     case TextureType_Count:     [[fallthrough]];
     default: FAIL; break;
     }
-    UpdateTextureInternal(tex);
+    const bool created = UpdateTextureInternal(tex);
+    tex->image_desc.data = {};  //the pixels belong to the caller and can be gone when the texture is resized
+    if (!created)
+    {
+        DeleteSokolTexture(tex);
+        s_textures.Erase(tex);
+        return {};
+    }
     return s_textures.IdOf(tex);
 }
 
@@ -552,7 +569,8 @@ void DeleteTexture(TextureID& id)
 {
     ZoneScoped;
     GfxTexture* tex = GetTexture(id);
-    DEBUG_LOG("GPU Buffer deleted '%s': %i\n", tex->name.data, tex->image);
+    VALIDATE(tex);
+    DEBUG_LOG("GPU Texture deleted '%s': %u\n", tex->params.name.data, tex->image.id);
     DeleteSokolTexture(tex);
     s_textures.Erase(id);
     id = {};
@@ -665,7 +683,8 @@ void DeleteSampler(SamplerID& id)
 {
     ZoneScoped;
     GfxSampler* sam = GetSampler(id);
-    DEBUG_LOG("GPU Buffer deleted '%s': %i\n", sam->name.data, sam->image);
+    VALIDATE(sam);
+    DEBUG_LOG("GPU Sampler deleted '%s': %u\n", sam->params.name.data, sam->sampler.id);
     sg_destroy_sampler(sam->sampler);
     s_samplers.Erase(id);
     id = {};
@@ -711,7 +730,7 @@ void DeleteGpuBuffer(GpuBufferID& id)
     ZoneScoped;
     GfxGpuBuffer* buf = GetGpuBuffer(id);
     VALIDATE(buf);
-    DEBUG_LOG("GPU Buffer deleted '%s': %i\n", buf->name.data, buf->image);
+    DEBUG_LOG("GPU Buffer deleted '%s': %u\n", buf->params.name.data, buf->buffer.id);
     sg_destroy_buffer(buf->buffer);
     s_buffers.Erase(id);
     id = {};
@@ -720,13 +739,19 @@ void DeleteGpuBuffer(GpuBufferID& id)
 void GpuBufferUpload(GpuBufferID id, const void* data, const size_t in_count, const u32 in_element_size)
 {
     ZoneScoped;
+    if (!data)
+        return; //nothing to upload. sokol would assert in debug and read from the nullptr in release
     GfxGpuBuffer* buf = GetGpuBuffer(id);
-    VALIDATE(buf->buffer.id);
+    VALIDATE(buf && buf->buffer.id);
     VALIDATE(in_count && in_element_size);
     GpuBufferParams& p = buf->params;
+    const u64 bytes = in_count * in_element_size;
+    const bool immutable = FlagIntersects(p.flags, GpuBufferFlag_Immutable);
+    //sokol only checks this in debug builds, in release it writes past the end of the GPU buffer
+    VALIDATE_M(immutable || bytes <= p.max_size, LogLevel_Error, "Upload of %llu bytes to '%s' is larger than its max_size of %llu",
+        (unsigned long long)bytes, p.name.data, (unsigned long long)p.max_size);
     p.count = in_count;
     p.element_size = in_element_size;
-    const u64 bytes = in_count * in_element_size;
 
     if (!p.has_uploaded)
     {
@@ -822,13 +847,13 @@ static_assert(MAX_SHADER_TEXTURES <= SG_MAX_TEXTURE_SAMPLER_PAIRS);
 //    ArrayView<Shader::InputElementDesc> input_layout,
 //    std::vector<ShaderMacro> macros = std::vector<ShaderMacro>())
 
-constexpr sg_shader_function ToSokol(const ShaderFile& s, const char* entry, const char* target)
+sg_shader_function ToSokol(const ShaderFile& s, const char* entry, const char* target)
 {
     sg_shader_function sf = {
         .source = s.text,
         .entry = entry,
         .d3d11_target = target,
-        .d3d11_filepath = ToString(s.filepath).c_str(),
+        .d3d11_filepath = ArenaPush(&g_arena, "%s", ToString(s.filepath).c_str()), //has to outlive this function
     };
     return sf;
 }
@@ -839,9 +864,9 @@ constexpr sg_uniform_type ToSokol(const ShaderConstantType a)
     switch (a)
     {
         case ShaderConstant_Float:  return SG_UNIFORMTYPE_FLOAT;
-        case ShaderConstant_Float2: return SG_UNIFORMTYPE_FLOAT;
-        case ShaderConstant_Float3: return SG_UNIFORMTYPE_FLOAT;
-        case ShaderConstant_Float4: return SG_UNIFORMTYPE_FLOAT;
+        case ShaderConstant_Float2: return SG_UNIFORMTYPE_FLOAT2;
+        case ShaderConstant_Float3: return SG_UNIFORMTYPE_FLOAT3;
+        case ShaderConstant_Float4: return SG_UNIFORMTYPE_FLOAT4;
         case ShaderConstant_Int:    return SG_UNIFORMTYPE_INT;
         case ShaderConstant_Int2:   return SG_UNIFORMTYPE_INT2;
         case ShaderConstant_Int3:   return SG_UNIFORMTYPE_INT3;
@@ -863,14 +888,17 @@ sg_image_sample_type GetSokolSampleType(const TextureFormat f)
 
         case TextureFormat_RGBA32_UINT:         [[fallthrough]];
         case TextureFormat_RGBA16_UINT:         [[fallthrough]];
-        case TextureFormat_RGBA8_UNORM:         [[fallthrough]];
-        case TextureFormat_RGBA8_UNORM_SRGB:    [[fallthrough]];
         case TextureFormat_RGBA8_UINT:          [[fallthrough]];
         case TextureFormat_RG8_UINT:            [[fallthrough]];
-        case TextureFormat_R8_UNORM:            [[fallthrough]];
         case TextureFormat_R8_UINT:             return SG_IMAGESAMPLETYPE_UINT;
 
-        case TextureFormat_RG11B10_FLOAT:       return SG_IMAGESAMPLETYPE_FLOAT;
+        //UNORM and SNORM are read as floats in the shader
+        case TextureFormat_RGBA16_FLOAT:        [[fallthrough]];
+        case TextureFormat_RG11B10_FLOAT:       [[fallthrough]];
+        case TextureFormat_RGBA8_UNORM:         [[fallthrough]];
+        case TextureFormat_RGBA8_UNORM_SRGB:    [[fallthrough]];
+        case TextureFormat_R8_UNORM:            [[fallthrough]];
+        case TextureFormat_R8_SNORM:            return SG_IMAGESAMPLETYPE_FLOAT;
 
         case TextureFormat_Depth:               [[fallthrough]];
         case TextureFormat_DepthStencil:        return SG_IMAGESAMPLETYPE_DEPTH;
@@ -891,26 +919,26 @@ sg_sampler_type  GetSokolSamplerType(const sg_image_sample_type a, const bool is
     {
         ASSERT(compare_func == GpuCompareFunc_Never);
         if (is_linear_filter)
-            return SG_SAMPLERTYPE_NONFILTERING;
-        else
             return SG_SAMPLERTYPE_FILTERING;
+        else
+            return SG_SAMPLERTYPE_NONFILTERING;
     }
     case SG_IMAGESAMPLETYPE_UNFILTERABLE_FLOAT:
     {
         ASSERT(compare_func == GpuCompareFunc_Never);
-        ASSERT(is_linear_filter);
+        ASSERT(!is_linear_filter);
         return SG_SAMPLERTYPE_NONFILTERING;
     }
     case SG_IMAGESAMPLETYPE_SINT:
     {
         ASSERT(compare_func == GpuCompareFunc_Never);
-        ASSERT(is_linear_filter);
+        ASSERT(!is_linear_filter);
         return SG_SAMPLERTYPE_NONFILTERING;
     }
     case SG_IMAGESAMPLETYPE_UINT:
     {
         ASSERT(compare_func == GpuCompareFunc_Never);
-        ASSERT(is_linear_filter);
+        ASSERT(!is_linear_filter);
         return SG_SAMPLERTYPE_NONFILTERING;
     }
     case SG_IMAGESAMPLETYPE_DEPTH:
@@ -1071,7 +1099,8 @@ void DeleteShader(ShaderID& id)
 {
     ZoneScoped;
     GfxShader* p = GetShader(id);
-    DEBUG_LOG("GPU Shader deleted '%s': %i\n", p->name.data, p->shader.id);
+    VALIDATE(p);
+    DEBUG_LOG("GPU Shader deleted '%s': %u\n", p->params.name.data, p->shader.id);
     sg_destroy_shader(p->shader);
     s_shaders.Erase(id);
     id = {};
@@ -1253,24 +1282,33 @@ sg_color_mask  ToSokol(const ColorMask a)
 PipelineID CreatePipeline(const PipelineParams& params)
 {
     ZoneScoped;
+    //Check everything before New(), so that a failure doesn't leave a dead pipeline behind
+    const GfxShader* shader = GetShader(params.shader);
+    VALIDATE_VM(shader, {}, LogLevel_Error, "Pipeline '%s' has no shader", params.name.data);
+    const VertexData* vertex_layout = s_gfx.vertex_layouts.Get(shader->params.vertex_layout);
+    VALIDATE_VM(vertex_layout, {}, LogLevel_Error, "Pipeline '%s' has no vertex layout", params.name.data);
+    const GfxTexture* depth = GetTexture(params.depth);
+    VALIDATE_V(!depth || depth->image_desc.sample_count == params.msaa_sample_count, {});
+    for (const RenderTarget& target : params.targets)
+    {
+        const GfxTexture* t = GetTexture(target.texture);
+        VALIDATE_V(!t || t->image_desc.sample_count == params.msaa_sample_count, {});
+    }
+
     GfxPipeline* pipe = s_pipelines.New();
     VALIDATE_V(pipe, {});
     PipelineParams& p = pipe->params;
     p = params;
-    const GfxShader* shader = GetShader(p.shader);
-    const GfxTexture* depth = GetTexture(p.depth);
 
     sg_pipeline_desc& desc = pipe->pipe_desc;
     desc = {};
-    desc.compute = false;
     desc.shader = shader->shader;
-    VertexData* vertex_layout = s_gfx.vertex_layouts.Get(shader->params.vertex_layout);
     desc.layout = vertex_layout->state;
+    desc.depth.pixel_format = SG_PIXELFORMAT_NONE; //the default is the format of the backbuffer
 
     //Depth
     if (depth)
     {
-        VALIDATE_V(depth->image_desc.sample_count == p.msaa_sample_count, {});
         desc.depth.pixel_format         = depth->image_desc.pixel_format;
         desc.depth.compare              = ToSokol(p.depth_compare_func);
         desc.depth.write_enabled        = false; //NOTE(CSH): Forced no write for now until needed
@@ -1282,15 +1320,13 @@ PipelineID CreatePipeline(const PipelineParams& params)
     //stencil
     desc.stencil = ToSokol(p.stencil);
 
-    for (i32 i = 0; i < MAX_SHADER_TEXTURES; i++)
+    for (i32 i = 0; i < MAX_COLOR_ATTACHMENTS; i++)
     {
         const RenderTarget& target = p.targets[i];
         if (target.texture.IsValid())
         {
             if (const GfxTexture* t = GetTexture(target.texture))
             {
-                VALIDATE_V(t->image_desc.sample_count == p.msaa_sample_count, {});
-
                 sg_color_target_state& ts = desc.colors[i];
                 ts.pixel_format = t->image_desc.pixel_format;
                 ts.write_mask = ToSokol(target.mask);
@@ -1316,7 +1352,8 @@ void DeletePipeline(PipelineID& id)
 {
     ZoneScoped;
     GfxPipeline* p = GetPipeline(id);
-    DEBUG_LOG("GPU Pipeline deleted '%s': %i\n", p->name.data, p->pipeline.id);
+    VALIDATE(p);
+    DEBUG_LOG("GPU Pipeline deleted '%s': %u\n", p->params.name.data, p->pipeline.id);
     sg_destroy_pipeline(p->pipeline);
     s_pipelines.Erase(id);
     id = {};
@@ -1342,13 +1379,8 @@ IdArray<UniformData> s_uniforms;
 bool _UpdateUniform(UniformData* u, ArrayView<u8> data_array, const u32 slot)
 {
     ASSERT(u);
-    if (data_array.Bytes() >= MAX_UNIFORM_BYTES)
-    {
-        DebugPrint("Failed to create uniform, uniform too large: %i", data_array.Bytes());
-        FAIL;
-        s_uniforms.Erase(u);
-        return false;
-    }
+    VALIDATE_VM(data_array.Bytes() <= MAX_UNIFORM_BYTES, false, LogLevel_Error, "Uniform is too large: %llu bytes", (unsigned long long)data_array.Bytes());
+    VALIDATE_VM(slot < MAX_SHADER_UNIFORMS, false, LogLevel_Error, "Invalid uniform slot: %u", slot);
 
     memmove(u->data, data_array.data, data_array.Bytes());
     u->size = (u32)data_array.Bytes();
@@ -1369,6 +1401,7 @@ UniformID CreateUniform(ArrayView<u8> data_array, const u32 slot)
 
     if (!_UpdateUniform(u, data_array, slot))
     {
+        s_uniforms.Erase(u);
         return {};
     }
     return s_uniforms.IdOf(u);
@@ -2789,22 +2822,26 @@ static bool SameScissor(const SimpleRect& a, const SimpleRect& b)
     return a.left == b.left && a.bot == b.bot && a.right == b.right && a.top == b.top;
 }
 
+//Same pipeline, bindings and uniforms: nothing has to be set again between the two draws
+static bool SameState(const DrawCallParams& a, const DrawCallParams& b)
+{
+    if (a.pipeline != b.pipeline || a.uniforms.used != b.uniforms.used)
+        return false;
+    for (u64 i = 0; i < a.uniforms.used; i++)
+        if (a.uniforms[i] != b.uniforms[i])
+            return false;
+    return SameBindings(a.bindings, b.bindings);
+}
+
 //A draw call can be folded into the previous one when everything matches and its
 //vertices directly follow the previous range. 2D drawing relies on this for batching.
 static bool CanAppendDrawCall(const DrawCallParams& prev, const DrawCallParams& next)
 {
-    if (prev.pipeline != next.pipeline || prev.bindings.index_buffer.IsValid() || NeedsClear(next))
+    if (prev.bindings.index_buffer.IsValid() || NeedsClear(next))
         return false;
     if (prev.vertex_index + prev.vertex_length != next.vertex_index)
         return false;
-    if (!SameScissor(prev.scissor, next.scissor) || !SameTargets(prev, next) || !SameBindings(prev.bindings, next.bindings))
-        return false;
-    if (prev.uniforms.used != next.uniforms.used)
-        return false;
-    for (u64 i = 0; i < prev.uniforms.used; i++)
-        if (prev.uniforms[i] != next.uniforms[i])
-            return false;
-    return true;
+    return SameScissor(prev.scissor, next.scissor) && SameTargets(prev, next) && SameState(prev, next);
 }
 
 //No Tracy zone: called hundreds of times per frame, the "Sokol draws" plot has the number
@@ -2874,6 +2911,7 @@ void RenderDrawCalls()
     //Consecutive draw calls with the same attachments share one render pass
     bool pass_open = false;
     DrawCallParams pass_params = {};
+    const DrawCallParams* applied = nullptr;    //draw call that set the current pipeline, bindings and uniforms
     Vec2I pass_size = {};
     bool pass_scissored = false;
 
@@ -2952,63 +2990,68 @@ void RenderDrawCalls()
             sg_begin_pass(&pass);
             pass_open = true;
             pass_params = params;
+            applied = nullptr;  //a new pass starts without any state
             pass_scissored = false;
         }
 
-        sg_apply_pipeline(pipe->pipeline);
-        sg_bindings sb = {};
-        sb.vertex_buffers[0] = vert->buffer;
-        sb.vertex_buffer_offsets[0] = {};
-        sb.index_buffer = ind ? ind->buffer : sg_buffer();
-        sb.index_buffer_offset = {};
+        if (!applied || !SameState(*applied, params))
+        {
+            applied = &params;
+            sg_apply_pipeline(pipe->pipeline);
+            sg_bindings sb = {};
+            sb.vertex_buffers[0] = vert->buffer;
+            sb.vertex_buffer_offsets[0] = {};
+            sb.index_buffer = ind ? ind->buffer : sg_buffer();
+            sb.index_buffer_offset = {};
 
-        for (i32 i = 0; i < bind.read_textures.used; i++)
-        {
-            GfxTexture* t = GetTexture(bind.read_textures[i]);
-            if (!t)
+            for (i32 i = 0; i < bind.read_textures.used; i++)
             {
-                DebugPrint("Added element to read_textures but no valid texture: %i '%s'", i, draw->name.data);
-                FAIL;
-                continue;
-            }
-            sb.views[i] = t->read_view;
-        }
-        for (i32 i = 0; i < bind.samplers.used; i++)
-        {
-            if (bind.samplers[i].IsValid())
-            {
-                GfxSampler* s = GetSampler(bind.samplers[i]);
-                if (!s)
+                GfxTexture* t = GetTexture(bind.read_textures[i]);
+                if (!t)
                 {
-                    DebugPrint("Added element to samplers but no valid sampler: %i '%s'", i, draw->name.data);
+                    DebugPrint("Added element to read_textures but no valid texture: %i '%s'", i, draw->name.data);
                     FAIL;
                     continue;
                 }
-                sb.samplers[i] = s->sampler;
+                sb.views[i] = t->read_view;
             }
-        }
-        sg_apply_bindings(&sb);
+            for (i32 i = 0; i < bind.samplers.used; i++)
+            {
+                if (bind.samplers[i].IsValid())
+                {
+                    GfxSampler* s = GetSampler(bind.samplers[i]);
+                    if (!s)
+                    {
+                        DebugPrint("Added element to samplers but no valid sampler: %i '%s'", i, draw->name.data);
+                        FAIL;
+                        continue;
+                    }
+                    sb.samplers[i] = s->sampler;
+                }
+            }
+            sg_apply_bindings(&sb);
 
-        //Constant Buffer / Uniforms
-        static_assert(SG_MAX_UNIFORMBLOCK_BINDSLOTS >= MAX_SHADER_UNIFORMS);
-        for (i32 i = 0; i < params.uniforms.used; i++)
-        {
-            const UniformID id = params.uniforms[i];
-            UniformData* u = s_uniforms.Get(id);
-            if (!u)
+            //Constant Buffer / Uniforms
+            static_assert(SG_MAX_UNIFORMBLOCK_BINDSLOTS >= MAX_SHADER_UNIFORMS);
+            for (i32 i = 0; i < params.uniforms.used; i++)
             {
-                DebugPrint("Error: Failed to get uniform index: %i gen: %i", id.index, id.generation);
-                FAIL;
-                continue;
+                const UniformID id = params.uniforms[i];
+                UniformData* u = s_uniforms.Get(id);
+                if (!u)
+                {
+                    DebugPrint("Error: Failed to get uniform index: %i gen: %i", id.index, id.generation);
+                    FAIL;
+                    continue;
+                }
+                if (u->slot < 0 || u->slot >= MAX_SHADER_UNIFORMS)
+                {
+                    DebugPrint("Error: Invalid slot: %i", u->slot);
+                    FAIL;
+                    continue;
+                }
+                const sg_range range = { .ptr = u->data, .size = u->size };
+                sg_apply_uniforms(u->slot, &range);
             }
-            if (u->slot < 0 || u->slot >= MAX_SHADER_UNIFORMS)
-            {
-                DebugPrint("Error: Invalid slot: %i", u->slot);
-                FAIL;
-                continue;
-            }
-            const sg_range range = { .ptr = u->data, .size = u->size };
-            sg_apply_uniforms(u->slot, &range);
         }
 
         //Scissor rects use a bottom left origin: left/bot is the corner, right/top the opposite one.
@@ -3019,12 +3062,13 @@ void RenderDrawCalls()
             !IsNearZero(params.scissor.right)   ||
             !IsNearZero(params.scissor.top))
         {
+            //Rounded outwards: sg_apply_scissor_rectf() truncates, which cuts off partly covered pixels
             const SimpleRect& r = params.scissor;
-            const float x0 = Min(r.left, r.right);
-            const float y0 = Min(r.bot, r.top);
-            const float w = Max(fabsf(r.Width()), 0.0f);
-            const float h = Max(fabsf(r.Height()), 0.0f);
-            sg_apply_scissor_rectf(x0, y0, w, h, false);
+            const i32 x0 = (i32)floorf(Min(r.left, r.right));
+            const i32 y0 = (i32)floorf(Min(r.bot, r.top));
+            const i32 x1 = (i32)ceilf(Max(r.left, r.right));
+            const i32 y1 = (i32)ceilf(Max(r.bot, r.top));
+            sg_apply_scissor_rect(x0, y0, x1 - x0, y1 - y0, false);
             pass_scissored = true;
         }
         else if (pass_scissored)
@@ -3035,11 +3079,13 @@ void RenderDrawCalls()
 
         ASSERT(!params.bindings.index_buffer.IsValid());//not implemented yet
         sg_draw(params.vertex_index, params.vertex_length, 1);
-
-        draw->~DrawCall();
     }
     if (pass_open)
         sg_end_pass();
+
+    //Not inside the loop: applied points at an earlier draw call
+    for (u64 draw_index = 0; draw_index < s_draw_count; draw_index++)
+        draws[draw_index].~DrawCall();
 
     ArenaClear(&s_draws);
     s_draw_count = 0;
@@ -3290,7 +3336,9 @@ bool RenderInitSokol()
 #error what is this OS supposed to support?
 #endif
 
-    bool result = SysRenderInit(&sys_desc);
+    if (!SysRenderInit(&sys_desc))
+        return false;   //without a device sg_setup() would crash
+
     sg_desc desc = { };
     //desc.environment.defaults.color_format = SG_PIXELFORMAT_RGBA8;
     //desc.environment.defaults.depth_format = SG_PIXELFORMAT_DEPTH_STENCIL;
@@ -3303,11 +3351,12 @@ bool RenderInitSokol()
     desc.view_pool_size = 2048;
     sg_setup(&desc);
     SokolProfilerInit();
-    return result;
+    return sg_isvalid();
 }
 void RenderDestroySokol()
 {
-    sg_shutdown();
+    if (sg_isvalid())
+        sg_shutdown();
     SysRenderDestroy();
 }
 
@@ -3327,7 +3376,7 @@ void UpdateBackbuffers()
             .msaa_samples = 1,
             .mip_count = 1,
             .dimension = TextureDimension_2D,
-            .format = TextureFormat_RG11B10_FLOAT,
+            .format = TextureFormat_RGBA16_FLOAT,
             .type = TextureFlag_ColorTarget,
             .update = TextureUpdateType_Immutable,
         };
@@ -3393,12 +3442,12 @@ static void SetWindowIcon(ArrayView<const ArrayView<const u8>> app_icons)
 bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> app_icons)
 {
     ZoneScoped;
-    SDL_Init(SDL_INIT_VIDEO);
+    VALIDATE_VM(SDL_Init(SDL_INIT_VIDEO), false, LogLevel_Error, "SDL_Init failed: %s", SDL_GetError());
 
     {
         const float normalRatio = 16.0f / 9.0f;
         SDL_Rect screen_size = {};
-        SDL_GetDisplayBounds(0, &screen_size);
+        SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &screen_size);
         gfx.screen_size = { screen_size.w, screen_size.h };
 #if 1
         //gfx.window_size = { 1280, 720 };
@@ -3431,7 +3480,7 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
     SDL_GetWindowSizeInPixels(gfx.window, &gfx.window_size.x, &gfx.window_size.y);
 
 #if 1
-    RenderInitSokol();
+    VALIDATE_VM(RenderInitSokol(), false, LogLevel_Error, "Failed to create the renderer");
 #else
 #if defined(WIN32)
     SDL_SetHint(SDL_HINT_RENDER_DRIVER, "direct3d11");
@@ -3459,7 +3508,7 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
     }
     {// Vertex_PNTC
         VertexParams params[] = {
-            { 0, 0, offsetof(Vertex_PNTC, position), VertexFormat_Float,    VertexSemantic_Position,    0, VertexStep_Vertex, 0 },
+            { 0, 0, offsetof(Vertex_PNTC, position), VertexFormat_Float3,   VertexSemantic_Position,    0, VertexStep_Vertex, 0 },
             { 1, 0, offsetof(Vertex_PNTC, normal),   VertexFormat_Float3,   VertexSemantic_Normal,      0, VertexStep_Vertex, 0 },
             { 2, 0, offsetof(Vertex_PNTC, uv),       VertexFormat_Float2,   VertexSemantic_TexCoord,    0, VertexStep_Vertex, 0 },
             { 3, 0, offsetof(Vertex_PNTC, color),    VertexFormat_Float4,   VertexSemantic_Color,       0, VertexStep_Vertex, 0 },
@@ -3643,8 +3692,6 @@ void CashRenderUpdate(double delta_time)
 }
 
 static struct ImguiInputHandler : InputHandler {
-    InputPriority priority = InputPriority_None;
-
     virtual bool OnKeyDown(const SDL_KeyboardEvent& event) override
     {
         // ImGui_ImplSDL3_ProcessEvent requires a SDL_Event and I don't want to pass that around since its mostly unneccesary
@@ -3666,7 +3713,7 @@ static struct ImguiInputHandler : InputHandler {
     {
         const SDL_Event e = { .text = event };
         ImGui_ImplSDL3_ProcessEvent(&e);
-        return ImGui::GetIO().WantCaptureMouse;
+        return ImGui::GetIO().WantTextInput;
     }
     virtual bool OnMouseMotion(const SDL_MouseMotionEvent& event) override
     {
@@ -3694,7 +3741,8 @@ static struct ImguiInputHandler : InputHandler {
 
     virtual bool OnGeneral(const SDL_Event& event) override
     {
-        return ImGui_ImplSDL3_ProcessEvent(&event);
+        ImGui_ImplSDL3_ProcessEvent(&event);
+        return false;   //window events are for everyone
     }
 } s_imgui_input_handler;
 
@@ -3702,37 +3750,27 @@ void CashImguiInit()
 {
     ZoneScoped;
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGuiIO& io = ImGui::GetIO(); (void)io;
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;     // Enable Keyboard Controls
-    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
+
+    //Creates the ImGui context, so it has to be first
+    simgui_desc_t desc = {};
+    desc.color_format = GetTexture(gfx.hdr_target)->image_desc.pixel_format;
+    desc.depth_format = SG_PIXELFORMAT_NONE;
+    desc.sample_count = 1;
+    desc.no_default_font = true;
+    desc.logger = { SgLogFunc, nullptr };
+    simgui_setup(&desc);
+    ImGui_ImplSDL3_InitForOther(gfx.window);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     io.IniFilename = NULL;
 
-    // Setup Dear ImGui style
     ImGui::StyleColorsDark();
-
-    // Setup scaling
-    float main_scale = SysMonitorScale();
+    const float main_scale = SysMonitorScale();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.ScaleAllSizes(main_scale);        // Bake a fixed style scale. (until we have a solution for dynamic style scaling, changing this requires resetting Style + calling this again)
-    style.FontScaleDpi = main_scale;        // Set initial font scale. (using io.ConfigDpiScaleFonts=true makes this unnecessary. We leave both here for documentation purpose)
-
-    simgui_desc_t desc = {};
-    desc.max_vertices;// default: 65536
-    desc.color_format = GetTexture(gfx.hdr_target)->image_desc.pixel_format;
-    desc.depth_format;
-    desc.sample_count;
-    desc.ini_filename;
-    desc.no_default_font = true;
-    desc.disable_paste_override;
-    desc.disable_set_mouse_cursor;
-    desc.disable_windows_resize_from_edges;
-    desc.write_alpha_channel;
-    desc.allocator;
-    desc.logger = { SgLogFunc, nullptr };
-
-    ImGui_ImplSDL3_InitForOther(gfx.window);
-    simgui_setup(&desc);
+    style.ScaleAllSizes(main_scale);
+    style.FontScaleDpi = main_scale;
 
     AddInputHandler(&s_imgui_input_handler);
 }
@@ -3841,5 +3879,5 @@ void CashRender()
 
 void CashRenderDestroy()
 {
-    SDL_DestroyRenderer(gfx.context);
+    RenderDestroySokol();   //the window is destroyed by OSDestroy()
 }

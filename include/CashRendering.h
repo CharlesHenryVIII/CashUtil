@@ -170,6 +170,7 @@ enum TextureFormat : u32 {
     TextureFormat_RGBA32_FLOAT,
     TextureFormat_RGBA32_UINT,
     TextureFormat_RG32_FLOAT,
+    TextureFormat_RGBA16_FLOAT,
     TextureFormat_RGBA16_UINT,
     TextureFormat_RG11B10_FLOAT,
     TextureFormat_R32_FLOAT,
@@ -355,10 +356,10 @@ template<typename T>
 inline void GpuBufferUpload(GpuBufferID id, const std::vector<T>& a)
 {
     ASSERT(a.size());
-    GpuBufferUpload(id, a.data(), a.size(), sizeof(T), false);
+    GpuBufferUpload(id, a.data(), a.size(), sizeof(T));
 }
 template<typename T>
-inline void Upload(GpuBufferID id, const ArrayView<T> a)
+inline void GpuBufferUpload(GpuBufferID id, const ArrayView<T> a)
 {
     ASSERT(a.size());
     GpuBufferUpload(id, a.data, a.size(), (u32)a.ElementBytes());
@@ -658,7 +659,7 @@ struct PipelineParams {
     bool alpha_to_coverage_enabled = false;
 
     //Textures
-    RenderTarget targets[MAX_SHADER_TEXTURES] = {};
+    RenderTarget targets[MAX_COLOR_ATTACHMENTS] = {};
 
     //Depth
     TextureID depth;
@@ -673,7 +674,7 @@ struct PipelineParams {
     StencilState stencil;
 };
 
-PipelineID CreatePipeline(const char* name, const PipelineParams& params);
+PipelineID CreatePipeline(const PipelineParams& params);
 void DeletePipeline(PipelineID& id);
 
 
@@ -739,7 +740,7 @@ struct DrawCallParams {
     i32 vertex_length = 0;
     SimpleRect scissor = {};
 
-    RenderColorAction color_actions[MAX_SHADER_TEXTURES] = {};
+    RenderColorAction color_actions[MAX_COLOR_ATTACHMENTS] = {};
     RenderDepthAction depth_action = {};
     RenderStencilAction stencil_action = {};
 
