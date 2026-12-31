@@ -3,7 +3,7 @@
 #include "CashMath.h"
 #include "CashRendering.h"
 #include "CashSystem.h"
-#include "Resource.h"
+#include "resource.h"
 
 #include "SDL3/SDL.h"
 #include <cstdint>
@@ -188,7 +188,7 @@ static void ConsoleClearInput()
     s_console.te_state.cursor = 0;
 }
 
-static [[nodiscard]] SimpleRect ConsoleRect()
+[[nodiscard]] static SimpleRect ConsoleRect()
 {
     const Vec2I window_size = s_console.window_size;// GetWindowSize();
 
@@ -819,12 +819,12 @@ static ConsoleCommand& AddCommand(const char* name)
 {
     ConsoleCheckForInit();
     ConsoleCommand command = {};
-    strcpy_s(command.name, name);
+    Sprintf(command.name, sizeof(command.name), "%s", name);
 
     auto it = s_console.commands.begin();
     for (; it != s_console.commands.end(); ++it)
     {
-        if (_strcmpi(name, it->name) < 0)
+        if (StringNaturalCompare(name, it->name) < 0)
         {
             break;
         }
@@ -1169,7 +1169,7 @@ static struct ConsoleInputHandler : InputHandler
 
         if (button == SDL_BUTTON_LEFT && pressed)
         {
-            const Vec2 pos = { event.x, event.y };//GetMousePosition();
+            const Vec2 pos = SysGetMousePosition();
             const SimpleRect rect = ScrollbarRect();
             if (Contains(rect, pos))
             {

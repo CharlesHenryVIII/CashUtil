@@ -51,6 +51,10 @@ void OSConvertWideCharToMultiByte(std::string& out, const std::wstring& in, Stri
 void OSExpandEnvironemntVariable(std::string& out, const std::string& in);
 void* OSGetDataFromResource(i32* out_size, const i32 resource_id);
 bool OSHasExeIcon();
+#ifdef LINUX
+//Defined by the app like SysMain(), see resources/ResourceLinux.cpp
+ArrayView<const u8> LinuxGetResource(const i32 resource_id);
+#endif
 
 u64 OSGetPageSize();
 void* OSReserveMemory(u64 bytes);

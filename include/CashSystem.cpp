@@ -343,7 +343,7 @@ Vec2 SysGetMousePosition()
 {
     Vec2 result;
     SDL_GetMouseState(&result.x, &result.y);
-    return result;
+    return result * SDL_GetWindowPixelDensity(gfx.window);  //in pixels, like gfx.window_size
 }
 Vec2I SysGetWindowSize()
 {
@@ -932,7 +932,7 @@ bool SysProcessEvents(float dt, SDL_Event* event)
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
         g_running = !(event->window.windowID == SDL_GetWindowID(gfx.window));
         break;
-    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:   //not RESIZED, that one is in points and Wayland scales them
     {
         gfx.window_size.x = event->window.data1;
         gfx.window_size.y = event->window.data2;

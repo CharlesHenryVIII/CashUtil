@@ -7,6 +7,8 @@
 #define STB_SPRINTF_IMPLEMENTATION
 #include "stb/stb_sprintf.h"
 
+#include <algorithm>
+
 
 
 const char* ReadEntireFileAsString(const char* fileName)
@@ -552,8 +554,8 @@ bool StringGetToken(char* buf, size_t size, const char** input)
     #define SYS_STRNICMP _strnicmp
 #else
     #include <strings.h>
-    #define SYS_STRICMP stricmp
     #define SYS_STRICMP strcasecmp
+    #define SYS_STRNICMP strncasecmp
 #endif
 
 bool StringCompare(StringCase case_sensitivity, const std::string& a, const std::string& b, const i32 num_chars)

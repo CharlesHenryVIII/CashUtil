@@ -3471,10 +3471,13 @@ bool CashRenderInit(const char* app_name, ArrayView<const ArrayView<const u8>> a
 
 
     u32 window_flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
+#ifdef LINUX
+    window_flags |= SDL_WINDOW_VULKAN;
+#endif
     gfx.window = SDL_CreateWindow(app_name, gfx.window_size.x, gfx.window_size.y, window_flags);
     if (!gfx.window)
     {
-        DebugPrint("Failed to create window");
+        DebugPrint("Failed to create window: %s", SDL_GetError());
         FAIL;
         return false;
     }
@@ -3696,7 +3699,7 @@ void CashRenderUpdate(double delta_time)
         desc.width = gfx.window_size.x;
         desc.height = gfx.window_size.y;
         desc.delta_time = delta_time;
-        desc.dpi_scale = 1.0f; //unsure
+        desc.dpi_scale = SDL_GetWindowPixelDensity(gfx.window); //the mouse events of SDL are in points, the window size in pixels
         simgui_new_frame(&desc);
     }
 }
