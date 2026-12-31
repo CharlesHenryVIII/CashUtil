@@ -327,8 +327,8 @@ ENUMOPS(GpuBufferBindLocation);
 enum GpuBufferFlag : u32 {
     GpuBufferFlag_None = 0,
     GpuBufferFlag_Immutable     = BIT(0), //Buffer Updated by CPU: Never
-    GpuBufferFlag_Dynamic       = BIT(1), //Buffer Updated by CPU: Infrequently
-    GpuBufferFlag_StreamUpdate  = BIT(2), //Buffer Updated by CPU: Every Frame
+    GpuBufferFlag_Dynamic       = BIT(1), //Buffer Updated by CPU: Infrequently. Keeps its data, but every upload makes the GPU buffer again (slow, on Vulkan it also waits for the GPU)
+    GpuBufferFlag_StreamUpdate  = BIT(2), //Buffer Updated by CPU: Every Frame. The data is only valid in the frame of the upload
     //GpuBufferFlag_WriteUnsealed = BIT(3),
     GpuBufferFlag_All = BIT(3) - 1,
 };

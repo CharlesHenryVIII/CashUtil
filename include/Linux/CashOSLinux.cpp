@@ -664,6 +664,8 @@ static bool CreateDevice()
     use.base.features.textureCompressionBC          = has.base.features.textureCompressionBC;
     use.base.features.textureCompressionETC2        = has.base.features.textureCompressionETC2;
     use.base.features.textureCompressionASTC_LDR    = has.base.features.textureCompressionASTC_LDR;
+    use.base.features.fragmentStoresAndAtomics      = has.base.features.fragmentStoresAndAtomics;
+    use.base.features.drawIndirectFirstInstance     = has.base.features.drawIndirectFirstInstance;
     if (present_wait)
     {
         use.present_id.presentId = VK_TRUE;

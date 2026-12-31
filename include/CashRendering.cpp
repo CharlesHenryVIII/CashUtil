@@ -463,6 +463,10 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
 {
     ZoneScoped;
     VALIDATE_VM(tp.format != TextureFormat_UNKNOWN, {}, LogLevel_Error, "Texture '%s' has no format", name ? name : "");
+    const i32 mip_count = Clamp<i32>(tp.mip_count, 1, CASH_GFX_MAX_MIPS);
+    const bool has_data = data && data[0].data;
+    for (i32 i = 1; has_data && i < mip_count; i++)
+        VALIDATE_VM(data[i].data, {}, LogLevel_Error, "Texture '%s' has no pixels for mip %i", name ? name : "", i);
     GfxTexture* tex = s_textures.New();
     VALIDATE_V(tex, {});
 
@@ -481,9 +485,9 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
     tex->image_desc.type = ToSokol(p.dimension);
     switch (p.update)
     {
-    case TextureUpdateType_Immutable:   tex->image_desc.usage.immutable             = true; break;
-    case TextureUpdateType_Dynamic:     tex->image_desc.usage.dynamic_update        = true; break;
-    case TextureUpdateType_StreamUpdate:tex->image_desc.usage.stream_update         = true; break;
+    case TextureUpdateType_Immutable:                                                       break;
+    case TextureUpdateType_Dynamic:     tex->image_desc.usage.copy_dst              = true; break;
+    case TextureUpdateType_StreamUpdate:tex->image_desc.usage.write_transient       = true; break;
     case TextureUpdateType_Count:                                               [[fallthrough]];
     default: FAIL;                                                                          break;
     }
@@ -510,20 +514,20 @@ TextureID CreateTextureAndUpload(const char* name, const TextureParams& tp, Arra
         p.size.z = 1;
     }
     tex->image_desc.num_slices = p.size.z;
-    tex->image_desc.num_mipmaps = Clamp<i32>(p.mip_count, 1, SG_MAX_MIPMAPS);
+    tex->image_desc.num_mipmaps = mip_count;
     tex->image_desc.pixel_format = ToSokol(p.format);
     tex->image_desc.sample_count = p.msaa_samples;
 
-    const i32 max_mips = tex->image_desc.num_mipmaps;
-    if (data)
+    std::vector<u8> all_mips;   //has to live until the image is created
+    if (has_data)
     {
-        for (i32 i = 0; i < max_mips; i++)
+        tex->image_desc.data = { data[0].data, data[0].Bytes() };
+        if (mip_count > 1)
         {
-            if (data[i].data)
-            {
-                tex->image_desc.data.mip_levels[i].ptr = data[i].data;
-                tex->image_desc.data.mip_levels[i].size = data[i].Bytes();
-            }
+            //sokol wants all mips in one block, starting with the largest
+            for (i32 i = 0; i < mip_count; i++)
+                all_mips.insert(all_mips.end(), data[i].begin(), data[i].end());
+            tex->image_desc.data = { all_mips.data(), all_mips.size() };
         }
     }
 
@@ -748,17 +752,22 @@ void GpuBufferUpload(GpuBufferID id, const void* data, const size_t in_count, co
     GpuBufferParams& p = buf->params;
     const u64 bytes = in_count * in_element_size;
     const bool immutable = FlagIntersects(p.flags, GpuBufferFlag_Immutable);
+    const bool dynamic = FlagIntersects(p.flags, GpuBufferFlag_Dynamic);
     //sokol only checks this in debug builds, in release it writes past the end of the GPU buffer
     VALIDATE_M(immutable || bytes <= p.max_size, LogLevel_Error, "Upload of %llu bytes to '%s' is larger than its max_size of %llu",
         (unsigned long long)bytes, p.name.data, (unsigned long long)p.max_size);
     p.count = in_count;
     p.element_size = in_element_size;
 
-    if (!p.has_uploaded)
+    if (!p.has_uploaded || dynamic)
     {
+        //Dynamic makes the buffer again for every upload, the old one stays alive until the GPU is done with it.
+        //Always with the full max_size, so that draws from earlier in the frame can't read past its end
+        sg_uninit_buffer(buf->buffer);  //does nothing the first time
+
         sg_buffer_desc desc = {};
         //desc.size = bytes; //Not sure about this
-        if (FlagIntersects(p.flags, GpuBufferFlag_Immutable))
+        if (immutable)
         {
             desc.data.ptr = data;
             desc.data.size = bytes;
@@ -771,37 +780,33 @@ void GpuBufferUpload(GpuBufferID id, const void* data, const size_t in_count, co
         desc.usage.vertex_buffer = p.type == GpuBufferType_Vertex;
         desc.usage.index_buffer = p.type == GpuBufferType_Index;
         desc.usage.storage_buffer = p.type == GpuBufferType_Structure;
-        desc.usage.immutable = FlagIntersects(p.flags, GpuBufferFlag_Immutable);
-        desc.usage.dynamic_update = FlagIntersects(p.flags, GpuBufferFlag_Dynamic);
-        desc.usage.stream_update = FlagIntersects(p.flags, GpuBufferFlag_StreamUpdate);
-        desc.usage.write_unsealed = false;//FlagIntersects(buf->flags, GpuBufferFlag_WriteUnsealed);
+        desc.usage.write_transient = FlagIntersects(p.flags, GpuBufferFlag_StreamUpdate);
+        desc.usage.write_unsealed = dynamic;//|| FlagIntersects(p.flags, GpuBufferFlag_WriteUnsealed);
         desc.label = p.name.data;
         sg_init_buffer(buf->buffer, desc);
+        //sg_seal_buffer() would mark a failed buffer as valid in release. The next upload tries it again
+        VALIDATE_M(sg_query_buffer_state(buf->buffer) != SG_RESOURCESTATE_FAILED, LogLevel_Error, "Couldn't create the GPU buffer '%s'", p.name.data);
         p.has_uploaded = true;
 
-        if (FlagIntersects(p.flags, GpuBufferFlag_Immutable))
-        {
+        if (immutable)
             return;
-        }
-
-        desc.data.ptr = data;
-        desc.data.size = bytes;
-
-        const sg_range range = { .ptr = data, .size = bytes };
-        sg_update_buffer(buf->buffer, range);
     }
     else
     {
-        VALIDATE(FlagIntersects(p.flags, GpuBufferFlag_Dynamic) || FlagIntersects(p.flags, GpuBufferFlag_StreamUpdate));
+        VALIDATE(FlagIntersects(p.flags, GpuBufferFlag_StreamUpdate));
+    }
 
-        sg_range update_data;
-        update_data.ptr = data;
-        update_data.size = bytes;
-
-        //sg_append_buffer();
-        //Appends data to a stream buffer
-        //sg_append_buffer(buf->buffer, &update_data);
-        sg_update_buffer(buf->buffer, &update_data);
+    sg_write_buffer_desc write = {};
+    write.src.data = { .ptr = data, .size = bytes };
+    write.dst.buffer = buf->buffer;
+    if (dynamic)
+    {
+        sg_write_buffer_unsealed(&write);
+        sg_seal_buffer(buf->buffer);
+    }
+    else
+    {
+        sg_write_buffer_transient(&write);
     }
 }
 
@@ -2962,11 +2967,11 @@ void RenderDrawCalls()
             }
             //depth
             pass.action.depth.load_action = params.depth_action.clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
-            pass.action.depth.store_action = _SG_STOREACTION_DEFAULT;
+            pass.action.depth.store_action = SG_STOREACTION_STORE;  //the default throws the depth away, a later pass or shader may need it
             pass.action.depth.clear_value = params.depth_action.clear_value;
             //stencil
             pass.action.stencil.load_action = params.stencil_action.clear_on_load ? SG_LOADACTION_CLEAR : SG_LOADACTION_LOAD;
-            pass.action.stencil.store_action = _SG_STOREACTION_DEFAULT;
+            pass.action.stencil.store_action = SG_STOREACTION_STORE;
             pass.action.stencil.clear_value = params.stencil_action.clear_value;
 
             //Bind Attachments
@@ -3169,14 +3174,6 @@ static void* SokolMemoryAddress(u32 id)
     return (void*)(uintptr_t)id;
 }
 
-static u64 SokolImageDataBytes(const sg_image_data& data)
-{
-    u64 bytes = 0;
-    for (const sg_range& mip : data.mip_levels)
-        bytes += mip.size;
-    return bytes;
-}
-
 static u64 SokolImageBytes(const sg_image_desc& desc)
 {
     u64 bytes = 0;
@@ -3197,7 +3194,7 @@ static void SokolImageCreated(const sg_image_desc* desc, sg_image image)
         return;
     }
     s_sokol_profiler.frame.images_created++;    //no message: there can be many
-    s_sokol_profiler.frame.upload_bytes += (i64)SokolImageDataBytes(desc->data);
+    s_sokol_profiler.frame.upload_bytes += (i64)desc->data.size;
     if (s_sokol_profiler.images.insert(image.id).second)
         TracyAllocN(SokolMemoryAddress(image.id), (size_t)SokolImageBytes(*desc), s_sokol_image_pool);
 }
@@ -3291,11 +3288,10 @@ static void SokolProfilerInit()
     hooks.make_pipeline     = [](const sg_pipeline_desc* desc, sg_pipeline pipeline, void*) { SokolCreatedMessage("pipeline", desc->label, sg_query_pipeline_state(pipeline)); };
     hooks.init_pipeline     = [](sg_pipeline pipeline, const sg_pipeline_desc* desc, void*) { SokolCreatedMessage("pipeline", desc->label, sg_query_pipeline_state(pipeline)); };
 
-    hooks.update_buffer     = [](sg_buffer, const sg_range* data, void*)                    { s_sokol_profiler.frame.upload_bytes += (i64)data->size; };
-    hooks.append_buffer     = [](sg_buffer, const sg_range* data, int, void*)               { s_sokol_profiler.frame.upload_bytes += (i64)data->size; };
-    hooks.update_image      = [](sg_image, const sg_image_data* data, void*)                { s_sokol_profiler.frame.upload_bytes += (i64)SokolImageDataBytes(*data); };
     hooks.write_buffer_unsealed = [](const sg_write_buffer_desc* desc, void*)               { s_sokol_profiler.frame.upload_bytes += (i64)(desc->size ? desc->size : desc->src.data.size); };
     hooks.write_image_unsealed  = [](const sg_write_image_desc* desc, void*)                { s_sokol_profiler.frame.upload_bytes += (i64)desc->src.data.size; };
+    hooks.write_buffer_transient = hooks.write_buffer_unsealed;
+    hooks.write_image_transient  = hooks.write_image_unsealed;
 
     hooks.begin_pass        = [](const sg_pass* pass, void*)                                { SokolBeginPass(pass); };
     hooks.end_pass          = [](void*)                                                     { SokolEndPass(); };
@@ -3350,6 +3346,9 @@ bool RenderInitSokol()
     //Every font size is its own texture (image + view), the defaults (128 images, 256 views) run out quickly
     desc.image_pool_size = 1024;
     desc.view_pool_size = 2048;
+    //Vulkan only: the StreamUpdate buffers and ImGui (vertices and font texture) of one frame have to fit in here.
+    //The default (16 MB) is too small for a full 2D vertex buffer and ImGui
+    desc.vulkan.transient_staging_buffer_size = (int)(MAX_2D_VERTS * sizeof(Vertex_PTC) + Mebibytes(16));
     sg_setup(&desc);
     SokolProfilerInit();
     return sg_isvalid();
@@ -3828,10 +3827,10 @@ void CashRender()
         pass.action = s_gfx.pass_action;
         pass.swapchain = swapchain;
 #endif
+        simgui_flush();     //ImGui::Render() and the uploads, has to be outside of a pass
         sg_begin_pass(&pass);
 
-        simgui_render();
-        //ImGui::Render();
+        simgui_draw();
         sg_end_pass();
     }
 
